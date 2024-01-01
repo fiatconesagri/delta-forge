@@ -1,0 +1,106 @@
+# Rayfish end-to-end tests
+
+Each scenario provisions a fleet of hosts, deploys `ray` over SSH, drives a flow end
+to end, and prints a `PASS`/`FAIL` line per check (exit non-zero on any failure). The
+shared SSH/deploy/reset/assert plumbing lives in [`../lib/`](../lib) and is sourced by
+every scenario.
+
+A host is anything that answers `ssh root@<ip>`, so there are two backends: real
+Scaleway instances (the default) and local Docker containers (`E2E_BACKEND=docker`).
+See [Backends](#backends).
+
+## Scenarios
+
+| Dir | Hosts | What it proves |
+|-----|-------|----------------|
+| [`device-cert/`](device-cert) | 3 | A third peer reaches a user identity backed by two paired devices (`ray pair` + DeviceCert), over a closed (invite-gated) network. |
+| [`connect/`](connect) | 2 | The `ray connect` direct 2-peer friend-request flow over the public pkarr DHT — request, approve, `[direct]` network, ping + `ray send`, per-network firewall, offline negative case. |
+| [`firewall/`](firewall) | 3 | The coordinator suggested-firewall pipeline (`suggest` → `pending`/`accept`, `auto-accept`, additive whitelist vs blacklist) and the per-packet rule matrix (UDP, port ranges, same-selector replace, `--network` scoping) over a real TUN. |
+| [`closed-net/`](closed-net) | 3 | Closed-net admission + lifecycle commands: live approval (`requests`/`accept`/`deny`), co-coordinator (`admin add`) gatekeeper resilience with a reusable key, `ray hostname` + magic-DNS, `ray leave`/`nuke`, and a `ray apply` smoke. |
+| [`apply/`](apply) | 3 | Declarative `ray apply` deploy end to end: create-if-absent + membership-gap diff, `--invite-missing`, `ray identityof`, alias/group expansion (`--dry-run`), real suggestion publish + data-plane enforcement, and `--prune`. |
+| [`dns/`](dns) | 2 | Magic DNS resolution over a real TUN: `<host>.<net>.ray` resolves via the system resolver, drives reachability, no host `:53` bind, non-`.ray` passthrough, and `ray down` revert. |
+| [`reliability/`](reliability) | 4 | Full-mesh packet-loss test: every pair probed both ways with `ping -c 1000 -i 0.01`, ICMP flood, and iperf3 UDP, over the rayfish tunnel vs the direct public-IP baseline. Fails when rayfish adds loss over the raw link. |
+
+Everything runs through one dispatcher, [`../e2e.sh`](../e2e.sh):
+
+```bash
+tests/e2e.sh <scenario>             # provision (if needed) + deploy + drive + assert
+tests/e2e.sh <scenario> provision   # just spin up instances -> <dir>/.servers
+tests/e2e.sh <scenario> teardown    # destroy the instances (manual)
+```
+
+where `<scenario>` is `device-cert`, `connect`, `firewall`, `closed-net`,
+`apply`, `dns`, `reliability`, or `bench` (run `tests/e2e.sh` with no scenario for usage). The per-scenario run steps live in `<dir>/run.sh`
+(still runnable directly once `.servers` exists); the fleet definitions and the
+provision/teardown/assert bodies are shared in [`../lib/`](../lib).
+
+The throughput/latency benchmark (`tests/e2e.sh bench`) is a sibling suite
+under [`../bench/`](../bench) (same shared `tests/lib/`).
+
+## Prerequisites (both backends)
+
+- `jq` (the assertions parse `ray status --json` on the runner), plus `just` and
+  `cross` with Docker running (the x86_64-linux build behind `just deploy`).
+- An SSH keypair at one of `~/.ssh/id_*`. Leave `SSH_KEY` at its default: `just scp`
+  runs bare `rsync`/`ssh` with no `-i`, so the hosts have to accept ssh's default
+  identity.
+
+## Backends
+
+`E2E_BACKEND` selects one; the `.servers` zone column records which backend wrote a
+fleet, and each backend refuses to touch the other's.
+
+### `scaleway` (default)
+
+Real instances, one fleet per scenario. Also needs `scw` authenticated
+(`scw account project list` should work) and your public key registered in the
+Scaleway account.
+
+### `docker`
+
+```bash
+E2E_BACKEND=docker tests/e2e.sh <scenario>
+```
+
+Each host is a container from [`../docker/`](../docker): Ubuntu 22.04 (the glibc floor
+`just cross` builds against) running systemd as PID 1, with sshd on `0.0.0.0:22`. They
+share one bridge and reach the internet through the host's NAT, which the daemon needs
+for pkarr and the relays. Also needs `/dev/net/tun` on the host; the containers run
+`--privileged`, because systemd manages its own cgroups.
+
+The fleet is recreated on every `run`. `device-cert` and `unpair` never call `ray up`
+after deploying, so a redeployed-but-not-reactivated daemon comes back in standby and
+every data-plane check fails; containers are cheap enough to just rebuild.
+`E2E_DOCKER_REUSE=1` keeps a live fleet if you want to poke at it.
+
+**Scaleway-only scenarios.** `exit-node`, `reliability` and `bench` exit early under
+this backend. All the containers share the host's public IP, and `exit-node` asserts
+the opposite by design ("srv-a and srv-b already share a public IP: the egress
+assertion would be meaningless"); `reliability` and `bench` measure the rayfish path
+against a direct-public-IP baseline that on one host is the same bridge.
+
+**What a green docker run does not cover:**
+
+- No NAT between peers, so no hole punching and no relay fallback anywhere.
+- The nodes take the direct `/etc/resolv.conf` DNS path; Scaleway's `ubuntu_jammy`
+  runs systemd-resolved and takes the D-Bus path. The conditional takeover block in
+  `dns/run.sh` is skipped on Scaleway and exercised here — complementary, not equal.
+- `dns/run.sh`'s "no host `:53` bind" check has no positive control in a container
+  with no `:53` listener at all, so it passes for free.
+- mDNS is off on the nodes (one bridge means every node hears every other one, which
+  no real fleet does). `E2E_DOCKER_MDNS=1` turns it back on.
+
+## Common environment overrides
+
+| Var | Default | Meaning |
+|-----|---------|---------|
+| `E2E_BACKEND` | `scaleway` | `scaleway` or `docker` |
+| `ZONE` | `fr-par-1` | Scaleway zone (provision) |
+| `TYPE` | `DEV1-S` | instance type (provision) |
+| `IMAGE` | `ubuntu_jammy` | instance image label (provision) |
+| `SSH_KEY` | `~/.ssh/id_ed25519` | private key for `root@<ip>` |
+| `KEEP_STATE` | `0` | `1` skips the per-run rayfish state wipe |
+| `E2E_DOCKER_REUSE` | `0` | `1` keeps a live container fleet instead of recreating it |
+| `E2E_DOCKER_REBUILD` | `0` | `1` rebuilds the node image |
+| `E2E_DOCKER_MDNS` | `0` | `1` leaves mDNS enabled on the nodes |
+| `E2E_DOCKER_IMAGE` / `_NET` / `_SUBNET` / `_SUBNET6` | see `lib/docker.sh` | names the backend uses |

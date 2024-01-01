@@ -1,0 +1,32 @@
+/target
+/ray-proto/target
+/docs
+.superpowers
+
+# Android build outputs / local config
+android/.gradle/
+android/build/
+android/app/build/
+**/jniLibs/**
+android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
+**/.cxx/
+
+# OS / editor cruft
+.DS_Store
+*.swp
+*.swo
+*~
+*.log
+
+# Local secrets — never commit
+.env
+.env.local
+*.key
+secrets/
+
+# Android Studio / IntelliJ project settings
+android/.idea/
+*.iml

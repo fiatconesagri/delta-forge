@@ -1,0 +1,1709 @@
+//! Mesh packet forwarding between TUN device and peer QUIC connections.
+//!
+//! Three concurrent tasks handle the data plane:
+//! - [`run_mesh`]: reads outgoing packets from TUN, routes to correct peer via [`PeerTable`]
+//! - [`spawn_peer_reader`]: one per peer, reads incoming datagrams and forwards to TUN writer
+//! - [`spawn_tun_writer`]: single task, writes incoming packets to the TUN device
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::Result;
+use bytes::{Bytes, BytesMut};
+use iroh::EndpointId;
+use iroh::endpoint::Connection;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::daemon::NetworkRegistry;
+use crate::dns;
+use crate::exit_node::{ExitClient, ExitContext, is_transitable};
+use crate::firewall::{self, Direction, SharedFirewall};
+use crate::membership::is_overlay_ip;
+use crate::peers::{DeviceUserMap, PeerRoute, PeerTable};
+use crate::stats::{DropReason, ForwardMetrics};
+
+/// Maximum datagram size accepted from a peer, including the [`TAG_LEN`]-byte
+/// network handle prefix. Anything larger is dropped before being parsed or
+/// written to the TUN device, bounding memory use under a flood of oversized
+/// datagrams from a malicious or buggy peer.
+const MAX_PEER_DATAGRAM: usize = 1500 + TAG_LEN;
+
+/// Bytes of the per-datagram network handle tag: a big-endian `u16` prefixed to
+/// every mesh datagram. Since one connection now carries every network the two
+/// peers share, the receiver can no longer infer a datagram's network from the
+/// connection (ALPN) — this handle names it. `0` is reserved as invalid.
+pub(crate) const TAG_LEN: usize = 2;
+
+/// Prefix `payload` (a raw IP packet) with its outbound network `handle`,
+/// producing the on-wire mesh datagram `[handle:u16 BE][ip packet…]`.
+pub(crate) fn tag_datagram(handle: u16, payload: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(TAG_LEN + payload.len());
+    buf.extend_from_slice(&handle.to_be_bytes());
+    buf.extend_from_slice(payload);
+    buf.freeze()
+}
+
+/// Split a received mesh datagram into its network `handle` and the IP-packet
+/// slice. `None` if it is too short to carry a tag.
+pub(crate) fn untag_datagram(datagram: &[u8]) -> Option<(u16, &[u8])> {
+    if datagram.len() < TAG_LEN {
+        return None;
+    }
+    let handle = u16::from_be_bytes([datagram[0], datagram[1]]);
+    Some((handle, &datagram[TAG_LEN..]))
+}
+
+/// Size of the TUN read pool. One allocation is amortized across the ~50
+/// datagrams that fit in a chunk: each packet is sliced off with a zero-copy
+/// `split_to(n).freeze()`, and a fresh chunk is only allocated once the current
+/// one is exhausted (the old chunk stays alive via the `Bytes` already handed to
+/// quinn and is freed as those datagrams are sent).
+const TX_POOL_CHUNK: usize = 64 * 1024;
+
+/// The port a stock `ssh` client targets (`ssh user@host.ray`). Defined here in
+/// the always-compiled forward core because the userspace SSH NAT below rewrites
+/// it on every platform, including Android, where the desktop-only `crate::ssh`
+/// module (which re-exports this) is gated out.
+pub(crate) const SSH_PORT: u16 = 22;
+
+/// Internal port the embedded SSH server binds. Mesh `:22` is translated
+/// to/from this port by the userspace NAT below. Chosen below the ephemeral
+/// source-port ranges so the outbound NAT (which matches `src_port == this`)
+/// can't collide with a kernel-assigned ephemeral port. See `crate::ssh`.
+pub(crate) const SSH_LISTEN_PORT: u16 = 30022;
+
+/// Userspace NAT that maps this node's mesh `:22` to/from the embedded SSH
+/// server's internal listen port ([`SSH_LISTEN_PORT`]). The kernel
+/// won't let us bind `<mesh-ip>:22` alongside a host sshd on `0.0.0.0:22`, so
+/// instead of an OS-firewall redirect (which would be Linux-only) we translate
+/// the port inside our own forwarding path, portable across every platform the
+/// TUN runs on. Inbound (peer -> us) rewrites dest `22 -> listen`; outbound
+/// (us -> peer) rewrites source `listen -> 22`. Active only while `ray firewall
+/// ssh` is on.
+struct SshNat {
+    active: AtomicBool,
+    v4: Ipv4Addr,
+    v6: Ipv6Addr,
+    listen_port: u16,
+}
+
+static SSH_NAT: OnceLock<SshNat> = OnceLock::new();
+
+/// Whether this node's data plane runs IPv6-only (`AppConfig::ipv6_only`). Set
+/// once at daemon start, before any packet moves. A process-wide flag rather
+/// than a field because the forwarding core is reached from the peer readers and
+/// the TUN loop alike, neither of which carries the daemon's config; the SSH NAT
+/// above uses the same shape for the same reason.
+static IPV6_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Record the IPv6-only mode for the forwarding path. Called at daemon start.
+pub fn set_ipv6_only(on: bool) {
+    IPV6_ONLY.store(on, Ordering::Relaxed);
+}
+
+/// True when mesh IPv4 carries no traffic on this node.
+pub(crate) fn ipv6_only() -> bool {
+    IPV6_ONLY.load(Ordering::Relaxed)
+}
+
+/// Whether an inbound datagram must be dropped for being mesh IPv4 on a node
+/// whose data plane is IPv6-only. Split out from [`evaluate_inbound`] so the
+/// rule is testable without flipping the process-wide flag under the other
+/// tests. Non-overlay destinations are exit-node transit, judged separately.
+fn is_disabled_mesh_ipv4(ipv6_only: bool, dst: IpAddr) -> bool {
+    ipv6_only && dst.is_ipv4() && is_overlay_ip(dst)
+}
+
+/// Register this node's mesh addresses + SSH listen port. Called once at daemon
+/// start; the NAT stays inactive until [`set_ssh_nat_active`].
+pub fn init_ssh_nat(v4: Ipv4Addr, v6: Ipv6Addr, listen_port: u16) {
+    let _ = SSH_NAT.set(SshNat {
+        active: AtomicBool::new(false),
+        v4,
+        v6,
+        listen_port,
+    });
+}
+
+/// Toggle the SSH port NAT (on when the mesh SSH server is running).
+pub fn set_ssh_nat_active(on: bool) {
+    if let Some(nat) = SSH_NAT.get() {
+        nat.active.store(on, Ordering::Relaxed);
+    }
+}
+
+/// The NAT config, or `None` when unset or inactive.
+fn ssh_nat() -> Option<&'static SshNat> {
+    SSH_NAT.get().filter(|n| n.active.load(Ordering::Relaxed))
+}
+
+impl SshNat {
+    fn is_ours(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v) => v == self.v4,
+            IpAddr::V6(v) => v == self.v6,
+        }
+    }
+}
+
+/// RFC 1624 incremental checksum update for a single changed 16-bit word:
+/// `HC' = ~(~HC + ~m + m')`. Used so a port rewrite doesn't require recomputing
+/// the whole TCP checksum.
+fn csum_replace2(check: u16, old: u16, new: u16) -> u16 {
+    let mut sum = (!check as u32) + (!old as u32 & 0xffff) + new as u32;
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Rewrite a TCP port in place for the SSH NAT, fixing the TCP checksum. When
+/// `inbound`, maps dest `22 -> listen_port` (packet addressed to our mesh `:22`);
+/// otherwise maps source `listen_port -> 22` (our SSH server's reply). Returns
+/// `true` if it rewrote. `info` is the already-parsed header, so the common case
+/// (no match) costs nothing.
+fn rewrite_ssh_port(pkt: &mut [u8], info: &firewall::PacketInfo, inbound: bool) -> bool {
+    let Some(nat) = ssh_nat() else { return false };
+    if info.protocol != 6 {
+        return false; // TCP only
+    }
+    let ihl = match pkt.first().map(|b| b >> 4) {
+        Some(4) => ((pkt[0] & 0x0f) as usize) * 4,
+        Some(6) => 40, // rayfish packets carry no IPv6 extension headers
+        _ => return false,
+    };
+    if pkt.len() < ihl + 18 {
+        return false;
+    }
+    let (port_off, old, new) = if inbound {
+        if !nat.is_ours(info.dst_ip) || info.dst_port != SSH_PORT {
+            return false;
+        }
+        (ihl + 2, SSH_PORT, nat.listen_port)
+    } else {
+        if !nat.is_ours(info.src_ip) || info.src_port != nat.listen_port {
+            return false;
+        }
+        (ihl, nat.listen_port, SSH_PORT)
+    };
+    pkt[port_off..port_off + 2].copy_from_slice(&new.to_be_bytes());
+    let ck_off = ihl + 16;
+    let old_ck = u16::from_be_bytes([pkt[ck_off], pkt[ck_off + 1]]);
+    let new_ck = csum_replace2(old_ck, old, new);
+    pkt[ck_off..ck_off + 2].copy_from_slice(&new_ck.to_be_bytes());
+    true
+}
+
+/// Decision returned by [`evaluate_inbound`] for a datagram received from a peer.
+pub(crate) enum InboundDecision {
+    /// Packet passed the firewall check and may be written to the TUN.
+    Accept,
+    /// Dropped by the local firewall. Carries the parsed packet so a fail-fast
+    /// REJECT reply can be built without re-parsing.
+    DropFirewall(firewall::PacketInfo),
+    /// Dropped: too large or not a parseable IP packet.
+    DropMalformed,
+    /// Dropped: the packet's source IP is not the sending peer's assigned mesh
+    /// address. A peer may only source packets from its own mesh IP, so this
+    /// blocks one peer from impersonating another's IP (ingress anti-spoofing).
+    DropSpoof,
+    /// Dropped: the datagram is bound for a non-overlay (internet) destination but
+    /// this node does not offer the sender an exit node on this network. Prevents
+    /// a non-exit node from silently transiting a peer's internet traffic.
+    DropExit,
+    /// Dropped: mesh IPv4 addressed to this node while it runs an IPv6-only data
+    /// plane. Accepting it would half-work: the packet reaches the local service,
+    /// but the reply follows the host's `100.64.0.0/10` route, which in this mode
+    /// belongs to another VPN.
+    DropIpv4Disabled,
+}
+
+/// Pure evaluation of an inbound peer datagram against the firewall and basic
+/// packet validity. Extracted from [`spawn_peer_reader`] so it can be unit-tested.
+///
+/// Non-IP / truncated / oversized packets are rejected (`DropMalformed`) rather
+/// than passed through: previously such packets bypassed the firewall entirely.
+pub(crate) fn evaluate_inbound(
+    packet: &[u8],
+    firewall: &SharedFirewall,
+    exit: &ExitContext,
+    peer_id: &EndpointId,
+    peer_ip: Ipv4Addr,
+    peer_ipv6: Ipv6Addr,
+    network: &str,
+) -> InboundDecision {
+    if packet.len() > MAX_PEER_DATAGRAM {
+        return InboundDecision::DropMalformed;
+    }
+    let Some(info) = firewall::parse_packet_info(packet) else {
+        return InboundDecision::DropMalformed;
+    };
+    // IPv6-only: refuse mesh IPv4 outright rather than accepting a packet we
+    // cannot answer. Exit-node transit (a non-overlay destination) is checked
+    // below and is not affected, since `ray exit-node use` is refused in this
+    // mode and serving one still forwards through the kernel's own routes.
+    if is_disabled_mesh_ipv4(ipv6_only(), info.dst_ip) {
+        return InboundDecision::DropIpv4Disabled;
+    }
+    // Ingress anti-spoofing: a peer may only inject packets sourced from its own
+    // assigned mesh address. Anything else (e.g. one peer forging another's mesh
+    // IP) is dropped before the firewall or any in-daemon listener sees it, so
+    // identity-from-source-IP (used by mesh SSH) stays trustworthy.
+    let src_ok = match info.src_ip {
+        IpAddr::V4(v4) => v4 == peer_ip,
+        IpAddr::V6(v6) => v6 == peer_ipv6,
+    };
+    if !src_ok {
+        // Exit-node client return traffic: replies to our internet-bound flows come
+        // back from our chosen exit peer sourced from the *host we reached*, not
+        // from the peer's mesh IP, so they can never satisfy the anti-spoof check.
+        // Exempt them (only when the sender is our exit peer, whichever shared
+        // network's handle the reply arrives under; the source is a routable public
+        // address, symmetric to the outbound is_transitable check so the exit peer
+        // cannot forge our LAN or loopback; and the packet is addressed to us) and
+        // let them face the firewall like any other inbound packet.
+        //
+        // They are not waved through: the conntrack entry our own outbound packet
+        // created is what admits the reply. So the exit peer can deliver traffic for
+        // flows we opened, but cannot inject unsolicited packets at our local ports.
+        // (It is on-path for our real flows and can forge within them, as any
+        // gateway or ISP can; that is what TLS is for. Reaching a service we never
+        // dialed is a different matter, and it can't.)
+        let dst_is_me = match info.dst_ip {
+            IpAddr::V4(v4) => v4 == exit.my_v4,
+            IpAddr::V6(v6) => v6 == exit.my_v6,
+        };
+        let exit_return = exit.client.is_return_from(peer_id, peer_ip)
+            && !is_overlay_ip(info.src_ip)
+            && is_transitable(info.src_ip)
+            && dst_is_me;
+        if !exit_return {
+            // A non-overlay source is a would-be exit-node reply: log why the
+            // exemption did not fire so a broken return path is diagnosable.
+            if !is_overlay_ip(info.src_ip) {
+                tracing::debug!(
+                    src = %info.src_ip,
+                    dst = %info.dst_ip,
+                    is_return = exit.client.is_return_from(peer_id, peer_ip),
+                    transitable = is_transitable(info.src_ip),
+                    dst_is_me,
+                    peer_ip = %peer_ip,
+                    my_v4 = %exit.my_v4,
+                    "exit-return exemption did not fire; dropping as spoofed"
+                );
+            }
+            return InboundDecision::DropSpoof;
+        }
+    }
+    // Exit-node transit: a datagram bound for a non-overlay (internet) destination
+    // is not for a mesh host at all. Forward it to the TUN (where the kernel NATs
+    // it out) only if we offer this sender an exit node on this network *and* the
+    // destination is one the internet could reach anyway ([`is_transitable`]: not
+    // our LAN, loopback, or link-local/metadata) *and* not one of this host's own
+    // addresses (the kernel would local-deliver those, skipping this firewall).
+    // Otherwise drop it, so a non-exit node never leaks a peer's traffic and an
+    // exit offer never doubles as a way into the gateway's own network or the
+    // gateway host itself. `peer_id` is already the sender's user
+    // identity, matching the allow-list. The normal inbound firewall is bypassed:
+    // this is transit, not traffic addressed to us.
+    if !is_overlay_ip(info.dst_ip) {
+        let permitted = exit.server.allows(network, peer_id)
+            && is_transitable(info.dst_ip)
+            && !exit.server.is_self_addr(info.dst_ip);
+        return if permitted {
+            InboundDecision::Accept
+        } else {
+            InboundDecision::DropExit
+        };
+    }
+    if firewall
+        .evaluate_packet(Direction::In, &info, peer_id, Some(network))
+        .is_deny()
+    {
+        return InboundDecision::DropFirewall(info);
+    }
+    InboundDecision::Accept
+}
+
+/// Application close code a peer sends when it deliberately leaves a network
+/// (`ray leave`). Distinguishes an intentional departure from a transient drop
+/// (timeout/reset), so only deliberate leaves prune the canonical member list.
+pub const LEAVE_CODE: u32 = 0x1ea5e;
+
+/// Application close code used to drop a peer that floods the control plane with
+/// messages (see [`crate::ratelimit::ControlGate`]). Distinct from
+/// [`LEAVE_CODE`]: a flooded-out peer did not depart the network, so it is
+/// treated as a non-intentional disconnect (the peer may reconnect; no quarantine).
+pub const ABUSE_CODE: u32 = 0xab05e;
+
+/// Application close code that tears down a link to a peer our verified roster no
+/// longer lists (a nullified device, or a `prune_departed_peers` cleanup after
+/// reconverge). It is transport teardown, never authority: membership is decided
+/// only by the network-key-signed blob, and the authoritative per-network kick is
+/// the in-band `ControlMsg::KickedFromNetwork`, not this close. On the receiving
+/// side it is classified as [`CloseReason::Kicked`] and only affects reconnection:
+/// we never evict the peer or leave a network on it. A coordinator reconnects (a
+/// member cannot evict the coordinator, e.g. a flapping link's mutual prune); a
+/// plain member does not (avoiding churn) and lets the in-band kick plus reconverge
+/// settle its membership. The closing side does not observe its own close code
+/// (that read is a local close), so it relies on the shared `pruned_peers` set to
+/// suppress its reconnect loop.
+pub const KICK_CODE: u32 = 0x14ced;
+
+/// Application close code an on-demand node sends when it closes a peer connection
+/// that has seen no traffic for the idle timeout. The remote peer classifies it as
+/// [`CloseReason::Idle`] and does **not** reconnect (the link is re-established
+/// lazily on the next packet either side sends). Distinct from a transient drop so
+/// an eager peer doesn't immediately re-dial the link we deliberately let go idle.
+pub const IDLE_CODE: u32 = 0x1d1e;
+
+/// How a peer's connection ended, from the perspective of the side that observed
+/// the close. Membership is decided solely by the network-key-signed roster, so a
+/// close code is a hint about intent, never authority over who is a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// Idle timeout, reset, control-flood close, or any non-graceful drop. The
+    /// peer may reconnect.
+    Transient,
+    /// The peer closed with [`LEAVE_CODE`] (`ray leave`): it deliberately departed
+    /// the last network we shared. A coordinator prunes it from the roster, and it
+    /// is not reconnected.
+    Left,
+    /// The peer closed with [`KICK_CODE`]: it removed *us* from *its* view (a
+    /// coordinator kicking us, or a member pruning what it believes is a stale
+    /// roster entry). We never treat this as the peer leaving: doing so would let a
+    /// member that wrongly kicks the coordinator during a flapping link evict a
+    /// valid member and desync the mesh. A network-key holder keeps the peer and
+    /// reconnects; the signed roster remains the sole authority.
+    Kicked,
+    /// The peer closed with [`IDLE_CODE`]: it deliberately let an idle connection
+    /// go (on-demand teardown). Never reconnect; the link comes back lazily on the
+    /// next packet either side sends.
+    Idle,
+}
+
+impl CloseReason {
+    /// Whether a coordinator should prune the peer from the signed roster on this
+    /// close. Only a deliberate `ray leave` does; a kick never evicts the closer.
+    pub fn prunes_member(self) -> bool {
+        matches!(self, CloseReason::Left)
+    }
+}
+
+/// Sent by [`spawn_peer_reader`] when a peer connection drops,
+/// consumed by the reconnect loop (joiner) or cleanup task (coordinator).
+///
+/// Since a peer now has a single connection carrying every shared network, a
+/// drop tears down the peer across **all** its networks at once (there is no
+/// per-network connection). A graceful per-network departure (`ray leave` of one
+/// of several shared networks) does not close the connection — it rides an
+/// in-band control message and is handled by the control dispatcher, not here.
+pub struct DisconnectEvent {
+    pub endpoint_id: EndpointId,
+    pub ip: Ipv4Addr,
+    pub ipv6: Ipv6Addr,
+    /// How the connection closed: a deliberate leave, a kick (the peer removed us
+    /// from its view), or a transient drop. Only [`CloseReason::Left`] prunes the
+    /// peer from a coordinated roster.
+    pub reason: CloseReason,
+    /// [`Connection::stable_id`] of the connection that dropped, so a consumer
+    /// can tell whether the connection currently stored for this peer is still
+    /// the one that died. `None` for a synthetic kick that is not tied to a live
+    /// connection (the cold-restore reconnect seed), which always proceeds.
+    ///
+    /// Guards an ABA race: when a peer's process is killed and it re-dials with
+    /// the same identity, the coordinator registers the fresh connection before
+    /// the old one's idle timeout fires. Without this id, the stale connection's
+    /// delayed disconnect would evict the fresh connection and drop the peer.
+    pub conn_stable_id: Option<usize>,
+}
+
+/// Shared data-plane handles threaded into every per-peer reader. All fields are
+/// cheap `Clone` (channels and Arc-backed handles), so a reader is spawned with a
+/// single bundle instead of six separate arguments. Built per spawn from the
+/// daemon's `MeshCtx` via `MeshCtx::forward_ctx`.
+pub struct ForwardCtx {
+    pub firewall: SharedFirewall,
+    /// Swappable sender cell for the TUN writer. Peer readers outlive TUN
+    /// attach/detach cycles (the control plane stays up across a VPN toggle), so
+    /// they resolve the current writer per packet through an `arc_swap` `Cache`
+    /// over this cell rather than capturing one sender. After a detach +
+    /// re-attach the cell points at the new writer, so a reader spawned during
+    /// the first `up()` keeps forwarding after the next one. See
+    /// [`DaemonState::attach_tun`].
+    pub tun_tx: Arc<arc_swap::ArcSwap<mpsc::Sender<Bytes>>>,
+    pub token: CancellationToken,
+    pub stats: Arc<ForwardMetrics>,
+    pub device_user_map: DeviceUserMap,
+    /// Exit-node state for the inbound path: the gateway allow policy (consulted
+    /// for any datagram bound for a non-overlay destination), our own exit
+    /// selection (whose return traffic bypasses the anti-spoof check), and our mesh
+    /// addresses.
+    pub exit: ExitContext,
+}
+
+/// True when a parsed packet is a DNS query addressed to the magic resolver IP,
+/// in either family. The IPv6 address is the one an IPv6-only data plane hands
+/// the OS (see [`dns::MAGIC_DNS_V6`]); both are always intercepted, so a host
+/// that names either one gets an answer.
+pub(crate) fn is_magic_dns(info: &firewall::PacketInfo) -> bool {
+    info.dst_port == 53
+        && (info.dst_ip == IpAddr::V4(dns::MAGIC_DNS_V4)
+            || info.dst_ip == IpAddr::V6(dns::MAGIC_DNS_V6))
+}
+
+/// Main TUN read loop. Reads outgoing packets from the TUN device and sends each
+/// to its peer over QUIC. When there is no live connection to the destination, an
+/// on-demand node buffers the packet and dials the peer (see below); with no dialer
+/// the packet is dropped.
+///
+/// On-demand lazy dial: the loop owns two maps, `buffered` (packets waiting for a
+/// peer's connection to come up, per peer) and `in_flight` (peers currently being
+/// dialed), plus an internal `done` channel. A packet to an unconnected roster
+/// member is buffered and, if no dial is in flight for that peer, a dial is spawned
+/// that reports back on `done`. When a dial completes the loop flushes that peer's
+/// buffered packets over the now-live route (or drops them if the dial failed). The
+/// dial itself runs off-loop, so a slow handshake never blocks forwarding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_mesh<R: crate::tun::TunRead>(
+    mut tun: R,
+    peers: PeerTable,
+    firewall: SharedFirewall,
+    token: CancellationToken,
+    stats: Arc<ForwardMetrics>,
+    resolver: Arc<dns::resolver::Resolver>,
+    tun_tx: mpsc::Sender<Bytes>,
+    dialer: Option<Arc<NetworkRegistry>>,
+) -> Result<()> {
+    let mut pool = BytesMut::with_capacity(TX_POOL_CHUNK);
+    // On-demand lazy-dial state, owned by this loop (no shared/locked buffer).
+    let mut buffered: HashMap<EndpointId, VecDeque<Bytes>> = HashMap::new();
+    let mut in_flight: HashSet<EndpointId> = HashSet::new();
+    let (done_tx, mut done_rx) = mpsc::channel::<(EndpointId, bool)>(64);
+    // Client-side exit-node selection (cheap Arc-backed clone), consulted for
+    // internet-bound packets. Default (no selection) when there is no registry.
+    let exit_client = dialer
+        .as_ref()
+        .map(|r| r.exit_client.clone())
+        .unwrap_or_default();
+    loop {
+        // Ensure a full MTU of contiguous spare capacity before reading (a short
+        // buffer would truncate the packet). `reserve` reuses the current chunk
+        // until it's exhausted, then allocates a fresh one, so allocation is
+        // amortized across many packets instead of paid per packet.
+        if pool.capacity() < MAX_PEER_DATAGRAM {
+            pool.reserve(TX_POOL_CHUNK);
+        }
+        // Race the read against cancellation and dial-completion. The read arm
+        // returns only the byte count so no borrow of `pool` escapes the `select!`
+        // (it's reused right below); the completion arm flushes inline and loops.
+        let n = tokio::select! {
+            _ = token.cancelled() => return Ok(()),
+            result = tun.read_into(&mut pool) => result?,
+            Some((peer, connected)) = done_rx.recv() => {
+                in_flight.remove(&peer);
+                let pkts = buffered.remove(&peer).unwrap_or_default();
+                flush_or_drop(&peers, &firewall, &stats, &tun_tx, &exit_client, connected, pkts)
+                    .await;
+                continue;
+            }
+        };
+        if n == 0 {
+            continue;
+        }
+        // Zero-copy hand-off: slice the packet out of the pool as an owned
+        // `Bytes` sharing the chunk's allocation, no copy, no per-packet malloc.
+        let pkt = pool.split_to(n).freeze();
+        tracing::debug!(len = n, first_byte = pkt[0], "TUN read");
+        let Some(info) = firewall::parse_packet_info(&pkt) else {
+            tracing::debug!(len = n, "not IP, dropping");
+            continue;
+        };
+        if is_magic_dns(&info) {
+            let resolver = resolver.clone();
+            let tun_tx = tun_tx.clone();
+            let pkt = pkt.clone();
+            tokio::spawn(async move {
+                resolver.handle_tun_query(&pkt, &info, &tun_tx).await;
+            });
+            continue; // do not fall through to peer routing
+        }
+        let Some(route) = resolve_send_route(&peers, &exit_client, info.dst_ip) else {
+            // No live connection to this destination (direct or via the exit peer).
+            // Dial the destination member itself for overlay traffic, or the
+            // configured exit peer for internet-bound traffic. Only known roster
+            // members are dialable.
+            let target = dialer.as_ref().and_then(|reg| {
+                let dst = dial_dst(&exit_client, info.dst_ip)?;
+                reg.resolve_route(dst)
+            });
+            let (Some(reg), Some(target)) = (dialer.as_ref(), target) else {
+                tracing::debug!(dst = %info.dst_ip, "no peer for dst");
+                stats.record_drop(DropReason::NoPeer);
+                continue;
+            };
+
+            let peer = target.endpoint_id;
+            // Buffer so the first packets of the flow aren't lost once connected. A
+            // single dial per peer runs at a time (in_flight dedup) and is bounded by
+            // LAZY_DIAL_TIMEOUT; on completion `done` flushes the buffer (success) or
+            // drops it and records the drops (timeout/failure).
+            buffered.entry(peer).or_default().push_back(pkt);
+
+            if in_flight.insert(peer) {
+                let reg = reg.clone();
+                let done = done_tx.clone();
+                tokio::spawn(async move {
+                    let connected = reg.dial_target(&target).await;
+                    let _ = done.send((peer, connected)).await;
+                });
+            }
+
+            continue;
+        };
+        send_over_route(&firewall, &stats, &tun_tx, &route, &info, pkt).await;
+    }
+}
+
+/// The mesh peer an outbound packet is sent to: the destination itself for overlay
+/// traffic, the selected exit peer for internet-bound traffic. `None` when a packet
+/// is internet-bound and no exit node is selected (it has nowhere to go).
+fn dial_dst(exit: &ExitClient, dst: IpAddr) -> Option<IpAddr> {
+    if is_overlay_ip(dst) {
+        return Some(dst);
+    }
+    Some(IpAddr::V4(exit.selection()?.ipv4))
+}
+
+/// Resolve the live route to send an outbound packet over: the destination's own
+/// mesh route for overlay traffic, or the configured exit peer's route for
+/// internet-bound traffic. `None` when the packet can't be routed (no live
+/// connection, or nothing to route it through).
+fn resolve_send_route(peers: &PeerTable, exit: &ExitClient, dst: IpAddr) -> Option<PeerRoute> {
+    if is_overlay_ip(dst) {
+        return match dst {
+            IpAddr::V4(v4) => peers.lookup_v4(&v4),
+            IpAddr::V6(v6) => peers.lookup_v6(&v6),
+        };
+    }
+    // Internet-bound: route it through the selected exit peer, pinned to the exit
+    // network's handle (the network whose allow-list permits us).
+    let sel = exit.selection()?;
+    peers.route_on_network(&sel.ipv4, &sel.network)
+}
+
+/// Flush packets buffered while a peer's on-demand connection came up. On success
+/// each is re-routed and sent over the now-live connection (its route may differ
+/// per packet, so look it up fresh); on failure they are dropped. Called by
+/// [`run_mesh`] when a dial completes.
+async fn flush_or_drop(
+    peers: &PeerTable,
+    firewall: &SharedFirewall,
+    stats: &ForwardMetrics,
+    tun_tx: &mpsc::Sender<Bytes>,
+    exit: &ExitClient,
+    connected: bool,
+    pkts: VecDeque<Bytes>,
+) {
+    if !connected {
+        for _ in &pkts {
+            stats.record_drop(DropReason::NoPeer);
+        }
+        return;
+    }
+
+    for pkt in pkts {
+        let Some(info) = firewall::parse_packet_info(&pkt) else {
+            continue;
+        };
+
+        let Some(route) = resolve_send_route(peers, exit, info.dst_ip) else {
+            // The connection vanished between dialing and flushing (a racing
+            // teardown); the flow's retransmit will re-drive it.
+            stats.record_drop(DropReason::NoPeer);
+            continue;
+        };
+
+        send_over_route(firewall, stats, tun_tx, &route, &info, pkt).await;
+    }
+}
+
+/// Firewall-check an outbound packet already routed to `route`, then send it as a
+/// tagged QUIC datagram. Applies the same reject-inject, drop-newest backpressure,
+/// and SSH source-port NAT as the main loop. Shared by [`run_mesh`] and the
+/// on-demand flush of packets buffered while a peer connection was established.
+pub(crate) async fn send_over_route(
+    firewall: &SharedFirewall,
+    stats: &ForwardMetrics,
+    tun_tx: &mpsc::Sender<Bytes>,
+    route: &PeerRoute,
+    info: &firewall::PacketInfo,
+    pkt: Bytes,
+) {
+    let n = pkt.len();
+    // Reachability is "we share a network", enforced by connection existence. The
+    // per-host firewall is the fine-grained gate.
+    if firewall
+        .evaluate_packet(
+            Direction::Out,
+            info,
+            &route.endpoint_id,
+            Some(&route.network),
+        )
+        .is_deny()
+    {
+        tracing::debug!(dst = %info.dst_ip, port = info.dst_port, "firewall denied outbound");
+        stats.record_drop(DropReason::Firewall);
+        // Fail fast (opt-in): inject a RST / ICMP-unreachable back into our own TUN
+        // so the local app's socket fails immediately instead of hanging.
+        if firewall.reject_enabled()
+            && let Some(reply) = crate::reject::build_reject(&pkt, info)
+        {
+            stats.record_reject();
+            let _ = tun_tx.send(reply).await;
+        }
+        return;
+    }
+    // PMTUD: if the packet (plus its tag) is larger than a single datagram can
+    // carry on this peer's current path, tell the source to lower its path MTU
+    // (ICMP "packet too big") instead of dropping into a blackhole. Injecting the
+    // reply into our own TUN makes the local kernel shrink the flow and resend a
+    // packet that fits. Common under an exit-node full tunnel: bulk internet
+    // traffic over a relayed peer whose datagram budget is below the 1280 TUN MTU.
+    // Not gated on `reject_enabled`: this is required PMTU signaling, not an
+    // opt-in fail-fast reject.
+    if let Some(max) = route.conn.max_datagram_size()
+        && n + TAG_LEN > max
+    {
+        let inner_mtu = max.saturating_sub(TAG_LEN) as u16;
+        tracing::debug!(dst = %info.dst_ip, len = n, max, inner_mtu, "packet too big for datagram; signalling PMTU");
+        if let Some(reply) = crate::reject::build_packet_too_big(&pkt, info, inner_mtu) {
+            let _ = tun_tx.send(reply).await;
+        }
+        stats.record_drop(DropReason::PacketTooBig);
+        return;
+    }
+    // Drop-newest at the application boundary: if the peer's QUIC datagram send
+    // buffer is too full to accept this packet (plus its tag) without evicting an
+    // already-queued (older) one, drop the *new* packet here instead of calling
+    // `send_datagram`, which would drop the *oldest* queued packet (see N6 in the
+    // datagram audit). This keeps the send path non-blocking while preferring
+    // drop-newest over drop-oldest.
+    if route.conn.datagram_send_buffer_space() < n + TAG_LEN {
+        tracing::trace!(
+            dst = %info.dst_ip,
+            space = route.conn.datagram_send_buffer_space(),
+            len = n,
+            "datagram send buffer full; dropping newest",
+        );
+        stats.record_drop(DropReason::Backpressure);
+        return;
+    }
+    // SSH NAT: rewrite our reply's source port (listen -> 22) so the peer sees it as
+    // coming from `:22`. The cheap pre-check (TCP + source port == listen port)
+    // gates the copy; `rewrite_ssh_port` still confirms the source IP is ours and
+    // no-ops otherwise, so ordinary traffic is untouched.
+    let pkt = if ssh_nat().is_some_and(|s| info.protocol == 6 && info.src_port == s.listen_port) {
+        let mut v = pkt.to_vec();
+        rewrite_ssh_port(&mut v, info, false);
+        Bytes::from(v)
+    } else {
+        pkt
+    };
+    // Prefix the network handle so the receiver, which shares one connection for all
+    // our networks, can recover which network this datagram belongs to (firewall
+    // scoping + reachability). `handle == 0` means we have no handle for the routed
+    // network yet (the peer hasn't been announced) — drop rather than send an
+    // undecodable datagram.
+    if route.handle == 0 {
+        stats.record_drop(DropReason::NoPeer);
+        return;
+    }
+    let tagged = tag_datagram(route.handle, &pkt);
+    match route.conn.send_datagram(tagged) {
+        Ok(()) => {
+            stats.record_tx(n);
+            // Outbound traffic keeps the connection off the idle reaper's list.
+            route.note_activity();
+        }
+        Err(e) => {
+            tracing::debug!(dst = %info.dst_ip, error = %e, "datagram send failed");
+            stats.record_drop(DropReason::SendFailure);
+        }
+    }
+}
+
+/// Spawns a task that reads QUIC datagrams from a single peer connection and
+/// forwards them to the TUN writer via `tun_tx`. On connection loss (or
+/// cancellation) it just exits; the owning [`MeshConnection`] observes the same
+/// close and reports the [`DisconnectEvent`] to the supervisor.
+///
+/// [`MeshConnection`]: crate::daemon::MeshConnection
+pub fn spawn_peer_reader(
+    conn: Connection,
+    peer_id: EndpointId,
+    peers: PeerTable,
+    ctx: ForwardCtx,
+) -> JoinHandle<()> {
+    let ForwardCtx {
+        firewall,
+        tun_tx,
+        token,
+        stats,
+        device_user_map,
+        exit,
+    } = ctx;
+    // A peer's v6 mesh address is the 120-bit blake3 of its identity and never
+    // collides, so it is fixed per-identity and derived once here. The v4 address
+    // can carry a collision suffix, so it is resolved per datagram from the peer's
+    // roster entry (see `resolve_inbound_by_id`) rather than captured at spawn —
+    // the reader starts when the connection opens, before the join handshake
+    // assigns the peer's collision-aware v4.
+    let peer_ipv6 = crate::membership::derive_ipv6(&peer_id);
+    use tracing::Instrument as _;
+    // Tag every event from this reader (drops, connection-lost) with the peer so
+    // the report bundle's logs are correlatable per peer. The connection carries
+    // all the peer's shared networks, so the reader is per-identity, not per-net.
+    let span = tracing::info_span!("peer", peer = %peer_id.fmt_short());
+    let reader = async move {
+        // Per-reader view of the swappable TUN sender. `Cache::load` revalidates
+        // against the cell and hands back the already-held `Arc` without touching
+        // its refcount, re-cloning only when `attach_tun` actually stored a new
+        // sender. The steady state (sender unchanged) is then refcount-free on the
+        // hottest path we have, while a re-attach still redirects this reader.
+        let mut tun_tx = arc_swap::cache::Cache::new(tun_tx);
+        loop {
+            // Wait for the next datagram, exiting on cancellation or connection
+            // loss. Keeping the `select!` to "yield a datagram or return" leaves
+            // the actual forwarding below at loop-body depth.
+            let datagram = tokio::select! {
+                _ = token.cancelled() => return,
+                result = conn.read_datagram() => match result {
+                    Ok(d) => d,
+                    Err(e) => {
+                        // Connection closed. The owning `MeshConnection` observes
+                        // the same close and reports the disconnect to the
+                        // supervisor; the reader just stops forwarding.
+                        tracing::debug!(peer = %peer_id.fmt_short(), error = %e, "peer datagram reader stopped");
+                        return;
+                    }
+                },
+            };
+            if datagram.len() > MAX_PEER_DATAGRAM {
+                stats.record_drop(DropReason::Malformed);
+                continue;
+            }
+            // Strip the network handle tag and resolve which network it names.
+            let Some((handle, _)) = untag_datagram(&datagram) else {
+                stats.record_drop(DropReason::Malformed);
+                continue;
+            };
+            // Resolve the peer's mesh v4 + arrival network from the handle in one
+            // pass, which also enforces the in-band reachability wall: it returns
+            // `None` unless the handle maps to a network *we* currently share with
+            // this peer per our own roster. So the peer's handle table alone can't
+            // smuggle a datagram into a network we don't agree it belongs to.
+            let Some((peer_ip, network)) = peers.resolve_inbound_by_id(&peer_id, handle) else {
+                stats.record_drop(DropReason::Spoof);
+                continue;
+            };
+            // Owned, zero-copy view of the IP packet (drops the 2-byte tag).
+            let datagram = datagram.slice(TAG_LEN..);
+
+            let peer_user = device_user_map.resolve(&peer_id);
+            match evaluate_inbound(
+                &datagram, &firewall, &exit, &peer_user, peer_ip, peer_ipv6, &network,
+            ) {
+                InboundDecision::Accept => {
+                    stats.record_rx(datagram.len());
+                    // SSH NAT: a packet to our mesh `:22` is rewritten to the
+                    // SSH server's internal listen port before injection. The
+                    // anti-spoof + firewall checks above already ran on the
+                    // original `:22` packet. Cheap pre-check avoids a copy on
+                    // ordinary traffic.
+                    let datagram = match ssh_nat() {
+                        Some(_) => match firewall::parse_packet_info(&datagram) {
+                            Some(info) if info.protocol == 6 && info.dst_port == SSH_PORT => {
+                                let mut v = datagram.to_vec();
+                                rewrite_ssh_port(&mut v, &info, true);
+                                Bytes::from(v)
+                            }
+                            _ => datagram,
+                        },
+                        None => datagram,
+                    };
+                    // Resolve the live writer for each packet: the sender is
+                    // swapped on every TUN re-attach (VPN toggle). A send error
+                    // means the writer is currently down (standby between a
+                    // detach and the next attach); drop the packet and keep the
+                    // reader alive so it forwards again once a new TUN attaches.
+                    let _ = tun_tx.load().send(datagram).await;
+                }
+                InboundDecision::DropFirewall(info) => {
+                    stats.record_drop(DropReason::Firewall);
+                    // Fail fast (opt-in): send a RST / ICMP-unreachable back over
+                    // this connection so the initiator on the other host fails
+                    // immediately. Its conntrack admits the reply (a RST matches
+                    // its outbound flow; the seeded `allow in icmp` rule admits an
+                    // ICMP error), so the initiator's app sees "connection refused".
+                    if firewall.reject_enabled()
+                        && let Some(reply) = crate::reject::build_reject(&datagram, &info)
+                    {
+                        stats.record_reject();
+                        let _ = conn.send_datagram(reply);
+                    }
+                }
+                InboundDecision::DropMalformed => stats.record_drop(DropReason::Malformed),
+                InboundDecision::DropSpoof => {
+                    stats.record_drop(DropReason::Spoof);
+                    tracing::debug!(
+                        peer = %peer_id.fmt_short(),
+                        "dropped inbound packet with spoofed source IP"
+                    );
+                }
+                InboundDecision::DropExit => {
+                    stats.record_drop(DropReason::ExitDenied);
+                    tracing::debug!(
+                        peer = %peer_id.fmt_short(),
+                        "dropped internet-bound packet: not an exit node for this sender"
+                    );
+                }
+                InboundDecision::DropIpv4Disabled => {
+                    stats.record_drop(DropReason::Ipv4Disabled);
+                    tracing::debug!(
+                        peer = %peer_id.fmt_short(),
+                        "dropped mesh IPv4 packet: this node runs an IPv6-only data plane"
+                    );
+                }
+            }
+        }
+    };
+    tokio::spawn(reader.instrument(span))
+}
+
+/// Spawns a task that consumes packets from `tun_rx` and writes them to the TUN
+/// device. Single instance per session, serializes writes without a Mutex.
+/// `active` is the data-plane gate: while it is false (standby, after `ray
+/// down`) inbound datagrams are dropped instead of written, so a node that
+/// stays connected to peers still carries no traffic.
+pub fn spawn_tun_writer<W: crate::tun::TunWrite>(
+    mut tun: W,
+    mut tun_rx: mpsc::Receiver<Bytes>,
+    active: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    tokio::spawn(async move {
+        while let Some(packet) = tun_rx.recv().await {
+            if !active.load(Ordering::Relaxed) {
+                // Data plane is down (standby). Drain and drop so the channel
+                // never backs up while we keep the control plane connected.
+                continue;
+            }
+            if let Err(e) = tun.write_packet(&packet).await {
+                tracing::warn!(error = %e, "TUN write failed");
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AsyncMutex;
+    use crate::firewall::Action;
+    use smol_str::SmolStr;
+
+    #[test]
+    fn only_a_deliberate_leave_prunes_the_member() {
+        // A `ray leave` (LEAVE_CODE) is the only close a coordinator acts on by
+        // pruning the member from the signed roster.
+        assert!(CloseReason::Left.prunes_member());
+        // A kick (the peer removed *us* from its view) must never evict the
+        // closer: that is what let a flapping link's mutual prune desync the mesh.
+        assert!(!CloseReason::Kicked.prunes_member());
+        // A transient drop keeps the member (offline peers stay in the roster).
+        assert!(!CloseReason::Transient.prunes_member());
+    }
+
+    #[derive(Default)]
+    struct FakeTunWriter {
+        written: Arc<AsyncMutex<Vec<Vec<u8>>>>,
+    }
+
+    impl crate::tun::TunWrite for FakeTunWriter {
+        async fn write_packet(&mut self, packet: &[u8]) -> anyhow::Result<()> {
+            self.written.lock().await.push(packet.to_vec());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_writer_writes_when_active() {
+        use std::sync::atomic::AtomicBool;
+        let writer = FakeTunWriter::default();
+        let sink = writer.written.clone();
+        let (tx, rx) = mpsc::channel::<Bytes>(8);
+        let active = std::sync::Arc::new(AtomicBool::new(true));
+        let handle = spawn_tun_writer(writer, rx, active);
+        tx.send(Bytes::from_static(b"kept")).await.unwrap();
+        drop(tx); // close channel so the writer task exits
+        handle.await.unwrap();
+        let got = sink.lock().await;
+        assert_eq!(got.as_slice(), &[b"kept".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn tun_writer_drops_when_inactive() {
+        use std::sync::atomic::AtomicBool;
+        let writer = FakeTunWriter::default();
+        let sink = writer.written.clone();
+        let (tx, rx) = mpsc::channel::<Bytes>(8);
+        let active = std::sync::Arc::new(AtomicBool::new(false));
+        let handle = spawn_tun_writer(writer, rx, active);
+        tx.send(Bytes::from_static(b"dropped")).await.unwrap();
+        drop(tx);
+        handle.await.unwrap();
+        assert!(sink.lock().await.is_empty());
+    }
+
+    #[test]
+    fn test_parse_packet_valid_ipv4() {
+        let mut packet = vec![0u8; 24];
+        packet[0] = 0x45;
+        packet[9] = 6; // TCP
+        packet[16] = 100;
+        packet[17] = 64;
+        packet[18] = 0;
+        packet[19] = 3;
+        let info = firewall::parse_packet_info(&packet).unwrap();
+        assert_eq!(info.dst_ip, Ipv4Addr::new(100, 64, 0, 3));
+        assert_eq!(info.protocol, 6);
+    }
+
+    #[test]
+    fn test_parse_packet_too_short() {
+        assert!(firewall::parse_packet_info(&[0x45; 10]).is_none());
+    }
+
+    #[test]
+    fn test_parse_packet_ipv6() {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x60; // IPv6
+        packet[6] = 6; // TCP next header
+        // dst at bytes 24-39
+        packet[24] = 0x02;
+        packet[25] = 0x01;
+        let info = firewall::parse_packet_info(&packet).unwrap();
+        assert!(info.dst_ip.is_ipv6());
+    }
+
+    /// Mesh address the test packets are sourced from; passed to
+    /// `evaluate_inbound` as the sending peer's assigned IP so the ingress
+    /// anti-spoof check passes.
+    const TEST_V4: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 5);
+    const TEST_V6: Ipv6Addr = Ipv6Addr::UNSPECIFIED;
+
+    fn make_tcp_packet(dst_port: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 24];
+        p[0] = 0x45; // IPv4, IHL=5
+        p[9] = 6; // TCP
+        p[12..16].copy_from_slice(&[100, 64, 0, 5]); // src ip (TEST_V4)
+        p[16..20].copy_from_slice(&[100, 64, 0, 3]); // dst ip
+        p[20] = 0;
+        p[21] = 80; // src port 80
+        p[22] = (dst_port >> 8) as u8;
+        p[23] = dst_port as u8;
+        p
+    }
+
+    /// This node's mesh addresses in the `evaluate_inbound` tests. Distinct from the
+    /// peer/packet addresses; only consulted by the exit return-traffic path.
+    const MY_V4: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+    const MY_V6: Ipv6Addr = Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 1);
+
+    /// Exit state for the firewall/anti-spoof tests: no exit offered and none
+    /// selected, so neither exit path fires (their destinations are overlay IPs).
+    fn no_exit() -> ExitContext {
+        ExitContext {
+            my_v4: MY_V4,
+            my_v6: MY_V6,
+            ..Default::default()
+        }
+    }
+
+    fn inbound_fw(default: Action, rules: Vec<firewall::FirewallRule>) -> SharedFirewall {
+        SharedFirewall::new(firewall::FirewallConfig {
+            default_inbound: default,
+            default_outbound: Action::Allow,
+            reject: false,
+            disabled: false,
+            rules,
+        })
+    }
+
+    #[test]
+    fn inbound_oversized_datagram_dropped_as_malformed() {
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let peer = iroh::SecretKey::generate().public();
+        let huge = vec![0u8; MAX_PEER_DATAGRAM + 1];
+        assert!(matches!(
+            evaluate_inbound(&huge, &fw, &no_exit(), &peer, TEST_V4, TEST_V6, "test-net"),
+            InboundDecision::DropMalformed
+        ));
+    }
+
+    #[test]
+    fn inbound_ipv6_evaluated_by_firewall() {
+        let fw = inbound_fw(Action::Deny, vec![]);
+        let peer = iroh::SecretKey::generate().public();
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x60; // IPv6
+        pkt[6] = 6; // TCP
+        // dst in the overlay 200::/7 range so it takes the firewall path (a
+        // non-overlay dst would instead be evaluated as exit-node transit).
+        pkt[24] = 0x02;
+        assert!(matches!(
+            evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V4, TEST_V6, "test-net"),
+            InboundDecision::DropFirewall(_)
+        ));
+    }
+
+    #[test]
+    fn inbound_firewall_denied_port() {
+        let peer = iroh::SecretKey::generate().public();
+        let fw = inbound_fw(
+            Action::Allow,
+            vec![firewall::FirewallRule {
+                direction: Direction::In,
+                action: Action::Deny,
+                protocol: firewall::Protocol::Tcp,
+                port: Some(firewall::PortRange { start: 22, end: 22 }),
+                peer: firewall::PeerFilter::Any,
+                network: None,
+                origin: firewall::RuleOrigin::Local,
+            }],
+        );
+        let blocked = make_tcp_packet(22);
+        let allowed = make_tcp_packet(80);
+        assert!(matches!(
+            evaluate_inbound(
+                &blocked,
+                &fw,
+                &no_exit(),
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropFirewall(_)
+        ));
+        assert!(matches!(
+            evaluate_inbound(
+                &allowed,
+                &fw,
+                &no_exit(),
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::Accept
+        ));
+    }
+
+    #[test]
+    fn inbound_clean_tcp_denied_by_secure_default() {
+        // The built-in default denies unsolicited inbound TCP (no service port is
+        // exposed out of the box).
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let pkt = make_tcp_packet(443);
+        assert!(matches!(
+            evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V4, TEST_V6, "test-net"),
+            InboundDecision::DropFirewall(_)
+        ));
+    }
+
+    #[test]
+    fn inbound_icmp_accepted_by_default() {
+        // Inbound ICMP is allowed-by-default so ping/reachability works out of the
+        // box even under the deny-inbound default.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let mut pkt = vec![0u8; 28];
+        pkt[0] = 0x45; // IPv4, IHL=5
+        pkt[9] = 1; // ICMP
+        pkt[12..16].copy_from_slice(&[100, 64, 0, 5]); // src ip (TEST_V4)
+        pkt[16..20].copy_from_slice(&[100, 64, 0, 3]); // dst ip
+        assert!(matches!(
+            evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V4, TEST_V6, "test-net"),
+            InboundDecision::Accept
+        ));
+    }
+
+    /// Compute the TCP checksum of a v4 packet (20-byte IP header) with the
+    /// checksum field treated as zero, what a correct packet's field should hold.
+    fn tcp_csum_v4(pkt: &[u8]) -> u16 {
+        let tcp = &pkt[20..];
+        let mut sum = 0u32;
+        for off in [12, 14, 16, 18] {
+            sum += u16::from_be_bytes([pkt[off], pkt[off + 1]]) as u32;
+        }
+        sum += 6; // protocol
+        sum += tcp.len() as u32;
+        let mut i = 0;
+        while i + 1 < tcp.len() {
+            if i != 16 {
+                // skip the checksum field itself
+                sum += u16::from_be_bytes([tcp[i], tcp[i + 1]]) as u32;
+            }
+            i += 2;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn ssh_nat_rewrites_port_and_keeps_checksum_valid() {
+        // `SSH_NAT` is a process-global `OnceLock`, so another test in this binary
+        // (e.g. the headless daemon build) may seed it first, making our
+        // `init_ssh_nat` a no-op. Read the addresses the NAT actually holds and
+        // build the packet from those, so the test is independent of run order.
+        init_ssh_nat(Ipv4Addr::new(100, 88, 0, 1), Ipv6Addr::LOCALHOST, 41384);
+        set_ssh_nat_active(true);
+        let (our_v4, listen_port) = {
+            let nat = ssh_nat().expect("nat active");
+            (nat.v4, nat.listen_port)
+        };
+
+        // v4 TCP packet from a peer to our mesh :22, with a correct checksum.
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&[100, 88, 0, 9]); // src (peer)
+        pkt[16..20].copy_from_slice(&our_v4.octets()); // dst (us)
+        pkt[20..22].copy_from_slice(&5000u16.to_be_bytes()); // src port
+        pkt[22..24].copy_from_slice(&22u16.to_be_bytes()); // dst port 22
+        pkt[32] = 0x50; // data offset = 5 (20-byte TCP header)
+        let ck = tcp_csum_v4(&pkt);
+        pkt[36..38].copy_from_slice(&ck.to_be_bytes());
+
+        let info = firewall::parse_packet_info(&pkt).unwrap();
+        assert!(rewrite_ssh_port(&mut pkt, &info, true));
+        let info2 = firewall::parse_packet_info(&pkt).unwrap();
+        assert_eq!(
+            info2.dst_port, listen_port,
+            "dest port rewritten 22 -> listen"
+        );
+        // The incrementally-updated checksum must equal a freshly computed one.
+        let field = u16::from_be_bytes([pkt[36], pkt[37]]);
+        assert_eq!(
+            field,
+            tcp_csum_v4(&pkt),
+            "checksum stays valid after rewrite"
+        );
+
+        // Inactive -> no rewrite.
+        set_ssh_nat_active(false);
+        let mut pkt2 = pkt.clone();
+        let info3 = firewall::parse_packet_info(&pkt2).unwrap();
+        assert!(!rewrite_ssh_port(&mut pkt2, &info3, true));
+    }
+
+    #[test]
+    fn csum_replace2_round_trips() {
+        // Swapping a field value and swapping it back restores the checksum.
+        let c = 0x1234u16;
+        assert_eq!(csum_replace2(csum_replace2(c, 22, 41384), 41384, 22), c);
+    }
+
+    #[test]
+    fn inbound_spoofed_source_ip_dropped() {
+        // A packet whose source IP isn't the sending peer's assigned mesh IP is
+        // dropped as spoofed, before the firewall or any in-daemon listener sees
+        // it, even when the firewall would otherwise allow it.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = inbound_fw(Action::Allow, vec![]);
+        let pkt = make_tcp_packet(80); // sourced from TEST_V4 (100.64.0.5)
+        // Same packet, but the peer is supposedly assigned a different IP.
+        assert!(matches!(
+            evaluate_inbound(
+                &pkt,
+                &fw,
+                &no_exit(),
+                &peer,
+                Ipv4Addr::new(100, 64, 0, 9),
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropSpoof
+        ));
+        // With the matching peer IP it passes.
+        assert!(matches!(
+            evaluate_inbound(&pkt, &fw, &no_exit(), &peer, TEST_V4, TEST_V6, "test-net"),
+            InboundDecision::Accept
+        ));
+    }
+
+    /// A TCP packet from TEST_V4 to `dst`, a non-overlay destination.
+    fn make_packet_to(dst: [u8; 4]) -> Vec<u8> {
+        let mut p = vec![0u8; 24];
+        p[0] = 0x45; // IPv4, IHL=5
+        p[9] = 6; // TCP
+        p[12..16].copy_from_slice(&[100, 64, 0, 5]); // src (TEST_V4)
+        p[16..20].copy_from_slice(&dst);
+        p[22] = 1;
+        p[23] = 0xbb; // dst port 443
+        p
+    }
+
+    /// A TCP packet from TEST_V4 to a public (non-overlay) destination.
+    fn make_public_packet() -> Vec<u8> {
+        make_packet_to([8, 8, 8, 8]) // 8.8.8.8 (internet)
+    }
+
+    #[test]
+    fn internet_bound_dropped_when_not_an_exit() {
+        // With no exit offered, a packet to the internet is dropped (not leaked),
+        // even though the source IP is legitimate.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = inbound_fw(Action::Allow, vec![]);
+        assert!(matches!(
+            evaluate_inbound(
+                &make_public_packet(),
+                &fw,
+                &no_exit(),
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropExit
+        ));
+    }
+
+    #[test]
+    fn internet_bound_accepted_for_allowed_exit_user() {
+        // When we offer an exit to this sender, the internet-bound packet is
+        // accepted for forwarding, bypassing the (deny-all) inbound firewall.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default()); // deny inbound
+        let exit = no_exit();
+        exit.server
+            .reload([("test-net", vec![peer.to_string()].as_slice())]);
+        assert!(matches!(
+            evaluate_inbound(
+                &make_public_packet(),
+                &fw,
+                &exit,
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::Accept
+        ));
+        // A different sender we don't allow is still dropped.
+        let other = iroh::SecretKey::generate().public();
+        assert!(matches!(
+            evaluate_inbound(
+                &make_public_packet(),
+                &fw,
+                &exit,
+                &other,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropExit
+        ));
+    }
+
+    #[test]
+    fn exit_transit_refuses_the_gateways_own_network() {
+        // An allowed exit client gets the internet, not the inside of the gateway:
+        // its LAN, its loopback, and above all the cloud metadata service (which
+        // hands out the gateway's instance credentials) are all refused.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = inbound_fw(Action::Allow, vec![]);
+        let exit = no_exit();
+        exit.server
+            .reload([("test-net", vec![peer.to_string()].as_slice())]);
+        for dst in [
+            [169, 254, 169, 254], // cloud instance metadata
+            [192, 168, 1, 1],     // the gateway's LAN router
+            [10, 0, 0, 5],        // RFC 1918
+            [172, 16, 0, 5],      // RFC 1918
+            [127, 0, 0, 1],       // the gateway's loopback
+            [224, 0, 0, 1],       // multicast
+        ] {
+            assert!(
+                matches!(
+                    evaluate_inbound(
+                        &make_packet_to(dst),
+                        &fw,
+                        &exit,
+                        &peer,
+                        TEST_V4,
+                        TEST_V6,
+                        "test-net"
+                    ),
+                    InboundDecision::DropExit
+                ),
+                "exit node transited a packet to {dst:?}, which is not on the internet"
+            );
+        }
+        // A genuinely public destination still goes through.
+        assert!(matches!(
+            evaluate_inbound(
+                &make_public_packet(),
+                &fw,
+                &exit,
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::Accept
+        ));
+    }
+
+    #[test]
+    fn exit_transit_refuses_the_gateways_own_public_ip() {
+        // The gateway's own public address is globally routable, but a packet
+        // transited to it is local-delivered by the gateway's kernel, reaching its
+        // services without ever passing its rayfish inbound firewall. Refused: an
+        // exit offer is a way to the internet, not into the gateway host.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default()); // deny inbound
+        let exit = no_exit();
+        exit.server
+            .reload([("test-net", vec![peer.to_string()].as_slice())]);
+        exit.server
+            .set_self_addrs([IpAddr::from([93, 184, 216, 34])].into());
+        assert!(matches!(
+            evaluate_inbound(
+                &make_packet_to([93, 184, 216, 34]),
+                &fw,
+                &exit,
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropExit
+        ));
+        // A neighboring public destination still transits.
+        assert!(matches!(
+            evaluate_inbound(
+                &make_packet_to([93, 184, 216, 35]),
+                &fw,
+                &exit,
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::Accept
+        ));
+    }
+
+    /// A TCP packet from a public source (8.8.8.8) to `dst` (an overlay IP): the
+    /// shape of exit-node return traffic arriving from our exit peer.
+    fn make_return_packet(dst: Ipv4Addr) -> Vec<u8> {
+        let mut p = vec![0u8; 24];
+        p[0] = 0x45; // IPv4, IHL=5
+        p[9] = 6; // TCP
+        p[12..16].copy_from_slice(&[8, 8, 8, 8]); // src 8.8.8.8 (from the internet)
+        p[16..20].copy_from_slice(&dst.octets()); // dst = our mesh IP
+        p[20] = 1;
+        p[21] = 0xbb; // src port 443
+        p
+    }
+
+    /// Exit state where `peer` is our selected exit node on `test-net`.
+    fn exit_via(peer: EndpointId) -> ExitContext {
+        let exit = no_exit();
+        exit.client.set(Some(crate::exit_node::ExitSelection {
+            peer_user: peer,
+            ipv4: TEST_V4,
+            network: SmolStr::new("test-net"),
+        }));
+        exit
+    }
+
+    /// The outbound half of the flow `make_return_packet` answers: our mesh IP to
+    /// 8.8.8.8:443. Sending it through the firewall records the conntrack entry.
+    fn open_flow_to_internet(fw: &SharedFirewall, peer: &EndpointId) {
+        let mut p = vec![0u8; 24];
+        p[0] = 0x45; // IPv4, IHL=5
+        p[9] = 6; // TCP
+        p[12..16].copy_from_slice(&MY_V4.octets()); // src = us
+        p[16..20].copy_from_slice(&[8, 8, 8, 8]); // dst 8.8.8.8
+        p[22] = 1;
+        p[23] = 0xbb; // dst port 443
+        let info = firewall::parse_packet_info(&p).unwrap();
+        assert!(
+            fw.evaluate_packet(Direction::Out, &info, peer, Some("test-net"))
+                .is_allow()
+        );
+    }
+
+    #[test]
+    fn exit_return_traffic_accepted_past_antispoof() {
+        // A reply from our exit peer (public src, our mesh IP as dst) is accepted
+        // even though its source is not the peer's mesh IP: the anti-spoof check it
+        // could never satisfy is skipped. It still goes through the firewall, and
+        // what lets it past the deny-inbound default is the conntrack entry our own
+        // outbound packet created.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let exit = exit_via(peer);
+        open_flow_to_internet(&fw, &peer);
+        assert!(matches!(
+            evaluate_inbound(
+                &make_return_packet(MY_V4),
+                &fw,
+                &exit,
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::Accept
+        ));
+    }
+
+    #[test]
+    fn exit_peer_cannot_inject_unsolicited_traffic() {
+        // The exit peer carries our internet traffic, which does NOT make it trusted
+        // to reach our local ports. With no flow of ours to answer, the same packet
+        // is dropped by the firewall like any other unsolicited inbound traffic.
+        // Otherwise `exit-node use` would silently hand that peer the ability to
+        // dial every service on this host, bypassing the firewall entirely.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default()); // deny inbound
+        let exit = exit_via(peer);
+        assert!(matches!(
+            evaluate_inbound(
+                &make_return_packet(MY_V4),
+                &fw,
+                &exit,
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropFirewall(_)
+        ));
+    }
+
+    #[test]
+    fn exit_return_traffic_not_addressed_to_us_is_spoof() {
+        // The relaxation only applies to packets addressed to our own mesh IP; a
+        // public-sourced packet to some other overlay IP still fails anti-spoof.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let exit = exit_via(peer);
+        assert!(matches!(
+            evaluate_inbound(
+                &make_return_packet(Ipv4Addr::new(100, 64, 0, 42)),
+                &fw,
+                &exit,
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropSpoof
+        ));
+    }
+
+    #[test]
+    fn exit_return_traffic_from_wrong_peer_is_spoof() {
+        // A public-sourced packet from a peer that is NOT our exit peer gets no
+        // relaxation and is dropped as spoofed. The wrong peer has its own mesh IP
+        // (two peers never share one), so neither the identity nor the IP match.
+        let exit_peer = iroh::SecretKey::generate().public();
+        let other = iroh::SecretKey::generate().public();
+        let other_ip = Ipv4Addr::new(100, 64, 0, 9);
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let exit = exit_via(exit_peer);
+        assert!(matches!(
+            evaluate_inbound(
+                &make_return_packet(MY_V4),
+                &fw,
+                &exit,
+                &other,
+                other_ip,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropSpoof
+        ));
+    }
+
+    #[test]
+    fn exit_return_traffic_accepted_by_ip_when_identity_differs() {
+        // Regression: the exemption must admit return traffic from our exit peer
+        // even when the sender's resolved user identity does not match the
+        // selection's (a device-vs-user-key mismatch). The verified mesh IPv4 the
+        // reader resolves for the sender is the robust match, and it is the exit
+        // peer's IP whatever family the reply is. Without the IP match every reply
+        // from the exit node was dropped as spoofed and traffic never flowed.
+        let selected_user = iroh::SecretKey::generate().public();
+        let arriving_user = iroh::SecretKey::generate().public(); // resolves differently
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let exit = no_exit();
+        exit.client.set(Some(crate::exit_node::ExitSelection {
+            peer_user: selected_user,
+            ipv4: TEST_V4, // the exit peer's mesh IPv4
+            network: SmolStr::new("test-net"),
+        }));
+        open_flow_to_internet(&fw, &arriving_user);
+        assert!(matches!(
+            evaluate_inbound(
+                &make_return_packet(MY_V4),
+                &fw,
+                &exit,
+                &arriving_user, // identity does NOT match selection.peer_user
+                TEST_V4,        // but the verified mesh IP does
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::Accept
+        ));
+    }
+
+    #[test]
+    fn exit_return_traffic_accepted_on_any_shared_network() {
+        // The gateway tags its replies via the generic route(), which picks the
+        // lexically-smallest network it shares with us, not necessarily the one we
+        // selected the exit on. The exemption is scoped to the peer identity, not
+        // the tag: a reply from our exit peer is accepted whichever shared
+        // network's handle it arrives under.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let exit = exit_via(peer); // selected on "test-net"
+        open_flow_to_internet(&fw, &peer);
+        assert!(matches!(
+            evaluate_inbound(
+                &make_return_packet(MY_V4),
+                &fw,
+                &exit,
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "another-net"
+            ),
+            InboundDecision::Accept
+        ));
+    }
+
+    #[test]
+    fn exit_return_traffic_with_martian_source_is_spoof() {
+        // Symmetric to the outbound is_transitable check: the exit peer cannot
+        // inject packets sourced from private/loopback/link-local space (e.g.
+        // forging our LAN gateway at 192.168.1.1), conntrack entry or not.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = SharedFirewall::new(firewall::FirewallConfig::default());
+        let exit = exit_via(peer);
+        open_flow_to_internet(&fw, &peer);
+        let mut p = make_return_packet(MY_V4);
+        p[12..16].copy_from_slice(&[192, 168, 1, 1]);
+        assert!(matches!(
+            evaluate_inbound(&p, &fw, &exit, &peer, TEST_V4, TEST_V6, "test-net"),
+            InboundDecision::DropSpoof
+        ));
+    }
+
+    #[test]
+    fn ipv6_only_drops_mesh_ipv4_but_not_ipv6_or_transit() {
+        let mesh_v4: IpAddr = "100.64.0.9".parse().unwrap();
+        let mesh_v6: IpAddr = "200::9".parse().unwrap();
+        let internet: IpAddr = "1.1.1.1".parse().unwrap();
+        // The magic-DNS IP lives in the peer range and stays reachable: the
+        // resolver is answered locally off the TUN, never over a peer link.
+        let magic = IpAddr::V4(crate::dns::MAGIC_DNS_V4);
+
+        assert!(is_disabled_mesh_ipv4(true, mesh_v4));
+        assert!(is_disabled_mesh_ipv4(true, magic));
+        assert!(!is_disabled_mesh_ipv4(true, mesh_v6));
+        // Internet-bound is exit-node transit, judged by the exit rules instead.
+        assert!(!is_disabled_mesh_ipv4(true, internet));
+        // Dual-stack (the default) never drops anything on this rule.
+        for dst in [mesh_v4, mesh_v6, internet, magic] {
+            assert!(!is_disabled_mesh_ipv4(false, dst));
+        }
+    }
+
+    #[test]
+    fn magic_dns_predicate_matches_only_magic_ip_port_53() {
+        let mk = |ip: IpAddr, port: u16| firewall::PacketInfo {
+            src_ip: "100.64.0.5".parse().unwrap(),
+            dst_ip: ip,
+            protocol: 17,
+            src_port: 50000,
+            dst_port: port,
+            tcp_flags: 0,
+            icmp_type: 0,
+            icmp_id: 0,
+        };
+        assert!(is_magic_dns(&mk(IpAddr::V4(crate::dns::MAGIC_DNS_V4), 53)));
+        assert!(!is_magic_dns(&mk(IpAddr::V4(crate::dns::MAGIC_DNS_V4), 80)));
+        assert!(!is_magic_dns(&mk("100.64.0.9".parse().unwrap(), 53)));
+    }
+
+    #[test]
+    fn inbound_tcp_accepted_when_port_explicitly_opened() {
+        // An explicit allow rule opens a port under the deny-inbound default.
+        let peer = iroh::SecretKey::generate().public();
+        let fw = inbound_fw(
+            Action::Deny,
+            vec![firewall::FirewallRule {
+                direction: Direction::In,
+                action: Action::Allow,
+                protocol: firewall::Protocol::Tcp,
+                port: Some(firewall::PortRange {
+                    start: 8080,
+                    end: 8080,
+                }),
+                peer: firewall::PeerFilter::Any,
+                network: None,
+                origin: firewall::RuleOrigin::Local,
+            }],
+        );
+        assert!(matches!(
+            evaluate_inbound(
+                &make_tcp_packet(8080),
+                &fw,
+                &no_exit(),
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::Accept
+        ));
+        // A different port stays denied.
+        assert!(matches!(
+            evaluate_inbound(
+                &make_tcp_packet(9090),
+                &fw,
+                &no_exit(),
+                &peer,
+                TEST_V4,
+                TEST_V6,
+                "test-net"
+            ),
+            InboundDecision::DropFirewall(_)
+        ));
+    }
+}

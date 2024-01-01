@@ -1,0 +1,1879 @@
+use std::collections::BTreeMap;
+use std::fs::Permissions;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+// Only the test-only `CONFIG_ENV_LOCK` holds one.
+#[cfg(test)]
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use iroh::{EndpointId, SecretKey};
+use serde::{Deserialize, Serialize};
+
+use crate::membership::GroupMode;
+
+/// The `ipv6-only` tri-state, also the shape `ray status` reports it in.
+pub use ray_proto::Ipv6Only;
+/// Per-network transport preference. Defined in `ray-proto` (shared with GUI
+/// frontends); re-exported here so existing `crate::config::TransportMode` paths work.
+pub use ray_proto::TransportMode;
+
+mod secret_key_hex {
+    use iroh::SecretKey;
+    use serde::{self, Serializer};
+
+    pub fn serialize<S>(key: &SecretKey, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&hex::encode(key.to_bytes()))
+    }
+}
+
+mod option_secret_key_hex {
+    use iroh::SecretKey;
+    use serde::de::Error;
+    use serde::{self, Deserializer, Serializer};
+
+    pub fn serialize<S>(key: &Option<SecretKey>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match key {
+            Some(k) => super::secret_key_hex::serialize(k, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<SecretKey>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt: Option<String> = serde::Deserialize::deserialize(deserializer)?;
+        match opt {
+            Some(s) => {
+                let bytes: [u8; 32] = hex::decode(&s)
+                    .map_err(Error::custom)?
+                    .try_into()
+                    .map_err(|_| Error::custom("secret key must be 32 bytes"))?;
+                Ok(Some(SecretKey::from(bytes)))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// Info about a member in a saved network config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberEntry {
+    pub identity: EndpointId,
+    pub ip: Ipv4Addr,
+    #[serde(default)]
+    pub is_coordinator: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+}
+
+/// A pre-approved peer that hasn't connected yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedConfigEntry {
+    pub identity: EndpointId,
+    pub ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+}
+
+/// A single saved network membership.
+///
+/// `Default` is for tests that care about two or three fields: the struct has
+/// twenty, and spelling them all out buries what a case is actually about.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    /// Human-friendly network alias (local only, not used for discovery).
+    pub name: String,
+    /// Membership mode: open or restricted.
+    #[serde(default)]
+    pub group_mode: GroupMode,
+    /// Our assigned IP in this network (None if coordinator, Some if member).
+    pub my_ip: Option<Ipv4Addr>,
+    /// Our hostname in this network (persisted so it survives daemon restarts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_hostname: Option<String>,
+    /// A locally-requested rename not yet confirmed by the signed blob. Set by
+    /// `ray hostname` on a member; the durable "deliver this rename to the
+    /// coordinator" intent. Survives daemon restarts and is *not* clobbered when
+    /// a reconverge applies a stale blob (unlike `my_hostname`), so the rename
+    /// keeps being re-sent until the coordinator publishes it. Cleared once the
+    /// blob reflects the new name (`rename_satisfied`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_hostname: Option<String>,
+    /// Known members in this network.
+    #[serde(default)]
+    pub members: Vec<MemberEntry>,
+    /// Pre-approved peers that haven't connected yet.
+    #[serde(default)]
+    pub approved: Vec<ApprovedConfigEntry>,
+    #[serde(default, with = "option_secret_key_hex")]
+    pub network_secret_key: Option<SecretKey>,
+    #[serde(default)]
+    pub network_public_key: Option<EndpointId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportMode>,
+    /// This node auto-installs coordinator-suggested firewall rules without a
+    /// manual review queue. Set per-network by `ray join --auto-accept-firewall`
+    /// or toggled later with `ray firewall auto-accept <net> on|off`.
+    #[serde(default, alias = "allow_trusted")]
+    pub auto_accept_firewall: bool,
+    /// Auto-accept incoming file offers from our own paired devices on this
+    /// network (no manual `ray files accept`). Own-devices-only (the sender's
+    /// user identity must match ours), so it is safe on by default. Opt out per
+    /// network with `ray join --no-auto-accept-files` or `ray files auto-accept
+    /// <net> off`.
+    #[serde(default = "default_true")]
+    pub auto_accept_files: bool,
+    /// Identities this coordinator has granted the per-network secret key to
+    /// (`ray admin add`). Local tracking only: the key is shared and not
+    /// attributable, so this is the coordinator's record of grants, not a
+    /// verifiable roster. Never published in the GroupBlob.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admins: Vec<EndpointId>,
+    /// This is an auto-minted 2-peer "direct connection" network (`ray connect`),
+    /// not a user-created mesh. Tagged so `ray status` can label it `[direct]`
+    /// and suppress its (non-shareable) room id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
+    /// The one peer this direct network was minted for, recorded at
+    /// `ray connect approve` time.
+    ///
+    /// Admission hands the network *secret key* to a pre-approved peer on a
+    /// direct network, because a direct link is symmetric and both ends
+    /// coordinate it. `direct` alone is a property of the network, so that rule
+    /// read as "any peer ever approved here becomes a co-coordinator", and a
+    /// later `ray requests accept` on the same network would silently give away
+    /// the key.
+    /// Naming the peer keeps the grant to the link it was meant for.
+    ///
+    /// `None` on networks minted before this field existed. See the fallback in
+    /// `admit_peer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_peer: Option<EndpointId>,
+    /// Peers authorized to SSH into this node over this network's mesh link
+    /// (`ray firewall ssh allow <net> <peer>`). Only consulted when the global
+    /// `ssh_enabled` toggle is on. Empty = no peer may SSH in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_allow: Vec<SshRule>,
+    /// Node-local, per-network aliases (`alias name -> identity string`), set via
+    /// `ray alias`. Display-only convenience: shown inline in `ray status` and
+    /// used to seed `ray apply`'s `aliases:` map. Never published in the
+    /// GroupBlob.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
+    /// Coordinator-local ephemeral policy: auto-remove a member offline
+    /// longer than this many seconds. `None` = off (default). The 1-hour floor
+    /// is enforced by the settings registry (`settings::apply_network`), so it
+    /// binds every writer; the CLI's duration parser rejects it earlier only to
+    /// give a nicer message. Local only (only the coordinator enforces);
+    /// never rides the signed blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_ttl_secs: Option<u64>,
+    /// Users permitted to route their internet-bound traffic out through this
+    /// node as an exit node (`ray exit-node allow <net> <user|*>`). Each entry
+    /// is a peer's user-identity (hex [`EndpointId`]) or `"*"` (any member).
+    /// A non-empty list means this node offers itself as an exit node on this
+    /// network and is what gates real forwarding; the offer is also advertised
+    /// in the signed blob (`Member.exit_node`) so peers can discover it. Local
+    /// policy, never published as an allow-list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_allow: Vec<String>,
+    /// The peer this node routes all non-mesh traffic through as an exit node
+    /// (`ray exit-node use <net> <peer>`), stored as the peer's user-identity or
+    /// endpoint-id string. `None` = direct egress (default). Local only; drives
+    /// default-route install and forward-loop routing on `ray up`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node_use: Option<String>,
+}
+
+/// One mesh-SSH authorization entry: a peer and the local unix users it may log
+/// in as. `peer` is a peer's user-identity (hex [`EndpointId`]) or `"*"` (any
+/// peer on the network). `users` lists the permitted login accounts; an **empty
+/// list means any non-root user** (the secure default), and `"*"` in the list
+/// means any user including root. Setting a peer's rule replaces its `users`
+/// (last write wins); the SSH server folds rules across shared networks at
+/// login (see [`crate::ssh`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshRule {
+    pub peer: String,
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// In-memory aggregate of the on-disk config. Reads assemble this from
+/// `settings.toml` (globals) + one `networks/<name>.toml` per network; writes
+/// are targeted (`save_settings` / `save_network` / `delete_network`) so a write
+/// to one network can never clobber another. See the storage section below.
+/// A global server override (relay / discovery-DNS / DNS-upstreams). `servers`
+/// holds preset keywords (`rayfish`, `n0`) or literal URLs/IPs as the user typed
+/// them; an empty list means unset (use the iroh n0 defaults). `replace` swaps
+/// the defaults out instead of augmenting them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerOverride {
+    #[serde(default)]
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+impl ServerOverride {
+    pub fn is_unset(&self) -> bool {
+        self.servers.is_empty()
+    }
+}
+
+/// Preset URL for the rayfish-operated iroh transport relay.
+pub const RELAY_PRESET_RAYFISH: &str = "http://relay.iroh.rayfish.xyz:3340";
+/// Preset URL for the rayfish-operated discovery-DNS / pkarr server.
+pub const DISCOVERY_PRESET_RAYFISH: &str = "http://dns.iroh.rayfish.xyz:8080";
+
+/// Default idle timeout for on-demand nodes: no data-plane or control traffic for
+/// this long closes a peer connection so the node returns to zero connections.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 120;
+
+fn validate_http_url(s: &str) -> Result<()> {
+    let u = url::Url::parse(s).with_context(|| format!("invalid URL: {s}"))?;
+    anyhow::ensure!(
+        matches!(u.scheme(), "http" | "https"),
+        "URL must be http or https: {s}"
+    );
+    Ok(())
+}
+
+/// Resolve one relay/discovery entry: the `rayfish` keyword maps to `preset`,
+/// anything else must be a valid http(s) URL (returned as-is).
+pub(crate) fn resolve_url_entry(entry: &str, preset: &str) -> Result<String> {
+    match entry {
+        "rayfish" => Ok(preset.to_string()),
+        other => {
+            validate_http_url(other)?;
+            Ok(other.to_string())
+        }
+    }
+}
+
+/// Resolve the relay override to concrete URL strings (presets expanded,
+/// validated). Empty when unset.
+pub fn relay_urls(o: &ServerOverride) -> Result<Vec<String>> {
+    o.servers
+        .iter()
+        .map(|e| resolve_url_entry(e, RELAY_PRESET_RAYFISH))
+        .collect()
+}
+
+/// Resolve the discovery-DNS override to concrete URL strings. Empty when unset.
+pub fn discovery_urls(o: &ServerOverride) -> Result<Vec<String>> {
+    o.servers
+        .iter()
+        .map(|e| resolve_url_entry(e, DISCOVERY_PRESET_RAYFISH))
+        .collect()
+}
+
+/// Merge configured DNS upstreams with the system-captured ones. `replace`
+/// drops the captured set; otherwise custom upstreams are tried first, then the
+/// captured ones. Unset returns the captured set unchanged.
+pub fn resolve_upstreams(o: &ServerOverride, captured: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    if o.servers.is_empty() {
+        return captured;
+    }
+    let custom: Vec<Ipv4Addr> = o.servers.iter().filter_map(|s| s.parse().ok()).collect();
+    if o.replace {
+        custom
+    } else {
+        custom.into_iter().chain(captured).collect()
+    }
+}
+
+/// Parse a comma list of entries (trimmed, empties dropped).
+pub(crate) fn parse_entries(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub mod settings;
+
+/// A minimal saved network, for tests that need a `NetworkConfig` to apply
+/// settings to or render messages from. Every field is at its default; only the
+/// name is meaningful.
+#[cfg(test)]
+pub(crate) fn empty_network_config(name: &str) -> NetworkConfig {
+    NetworkConfig {
+        name: name.to_string(),
+        group_mode: GroupMode::Open,
+        my_ip: None,
+        my_hostname: None,
+        pending_hostname: None,
+        members: vec![],
+        approved: vec![],
+        network_secret_key: None,
+        network_public_key: None,
+        transport: None,
+        auto_accept_firewall: false,
+        auto_accept_files: true,
+        admins: vec![],
+        direct: false,
+        direct_peer: None,
+        ssh_allow: vec![],
+        aliases: BTreeMap::new(),
+        ephemeral_ttl_secs: None,
+        exit_allow: vec![],
+        exit_node_use: None,
+    }
+}
+
+/// Apply a `ray config set`/`unset` to the in-memory config. Delegates to the
+/// settings registry; kept as a thin wrapper so existing callers don't need to
+/// know about `settings::apply_global`.
+pub fn config_set(
+    cfg: &mut AppConfig,
+    key: settings::GlobalKey,
+    value: &str,
+    replace: bool,
+) -> Result<()> {
+    settings::apply_global(cfg, key, value, replace)
+}
+
+pub(crate) fn render_override(o: &ServerOverride) -> String {
+    if o.is_unset() {
+        "<default>".to_string()
+    } else {
+        let mode = if o.replace { "replace" } else { "augment" };
+        format!("{} ({mode})", o.servers.join(","))
+    }
+}
+
+/// Render global settings as `(key, value)` rows for `ray config get`. With a
+/// key, returns just that one; without, every global key. Driven off
+/// `GlobalKey::ALL` rather than a hand-kept list, so a new key shows up here
+/// the moment it exists instead of being silently unlistable.
+pub fn config_get(cfg: &AppConfig, key: Option<settings::GlobalKey>) -> Vec<(String, String)> {
+    use settings::GlobalKey;
+    let row = |k: GlobalKey| (k.name().to_string(), settings::render_global(cfg, k));
+    match key {
+        Some(k) => vec![row(k)],
+        None => GlobalKey::ALL.iter().copied().map(row).collect(),
+    }
+}
+
+/// A closed-network join that was queued for coordinator approval and has not
+/// yet been admitted. Persisted so the background retry survives a restart.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingJoinEntry {
+    /// The network public key (bare room id) we asked to join.
+    pub network_key: String,
+    /// The local display name to use once admitted, if the user gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_true")]
+    pub mdns_enabled: bool,
+    /// Local UID authorized to control the daemon without root (Tailscale's
+    /// `--operator` model). `None` means root-only for mutating commands.
+    #[serde(default)]
+    pub operator_uid: Option<u32>,
+    /// Personal default hostname used when creating/joining a network without an
+    /// explicit `--hostname`. Set via `ray up --hostname <name>`. `None` falls
+    /// back to a random generated name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_hostname: Option<String>,
+    /// Per-user "contact key" used by `ray connect`: a standing, rotatable
+    /// identity (distinct from the transport key and per-network keys) published
+    /// to pkarr so others can request a direct connection without a room id or
+    /// invite code. Lazily generated on first use via [`contact_secret`].
+    #[serde(default, with = "option_secret_key_hex")]
+    pub contact_secret_key: Option<SecretKey>,
+    /// Custom iroh transport relay servers (NAT-traversal fallback).
+    #[serde(default)]
+    pub relay: ServerOverride,
+    /// Custom iroh discovery-DNS / pkarr server (endpoint resolution + record
+    /// publish). Also redirects the `dht.rs` pkarr client.
+    #[serde(default)]
+    pub discovery_dns: ServerOverride,
+    /// Custom Magic DNS upstream forwarders for non-`.ray` queries (IPv4 only).
+    #[serde(default)]
+    pub dns_upstreams: ServerOverride,
+    /// Global toggle for the embedded mesh SSH server (`ray firewall ssh on`).
+    /// When on, the daemon listens on each mesh IP's port 22 and admits peers
+    /// authorized in a network's [`NetworkConfig::ssh_allow`] list. Off by default.
+    #[serde(default)]
+    pub ssh_enabled: bool,
+    /// On-demand connection mode (battery-minimizing, Tailscale-style). When on,
+    /// the node does not eagerly dial peers at startup: it restores memberships and
+    /// the roster locally, dials a peer lazily on the first outgoing packet that
+    /// needs it, and tears down connections idle past [`idle_timeout_secs`].
+    ///
+    /// On by default; a latency-sensitive server or always-push coordinator can turn
+    /// it off (`ray config set on-demand off`) to stay eagerly connected.
+    #[serde(default = "default_true")]
+    pub on_demand: bool,
+    /// IPv6-only data plane, for hosts that share the box with another VPN
+    /// claiming `100.64.0.0/10` (Tailscale). The `/10` connected route is not
+    /// installed, mesh IPv4 carries no traffic, and the responder answers AAAA
+    /// only. The TUN keeps its own derived IPv4 as a `/32`, not for Magic DNS
+    /// (that moves to [`crate::dns::MAGIC_DNS_V6`]) but because the address is
+    /// still this node's internal handle: peer table, roster, and `ray status`
+    /// all key on it. Read once at daemon start (the TUN is built there), so a
+    /// change needs a restart.
+    ///
+    /// [`Ipv6Only::Auto`] (the key absent, the default) starts the daemon in
+    /// this mode when the startup scan finds another VPN already on
+    /// `100.64.0.0/10`. An auto decision is never written back, so the mode
+    /// follows the host and stops when the other VPN does; [`Ipv6Only::Off`] is
+    /// a standing instruction to refuse to start on such a host instead.
+    #[serde(default, skip_serializing_if = "Ipv6Only::is_auto")]
+    pub ipv6_only: Ipv6Only,
+    /// Seconds of no traffic before an on-demand node closes a peer connection.
+    /// `None` uses [`DEFAULT_IDLE_TIMEOUT_SECS`]. Only consulted when `on_demand`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    /// Opt-in automatic updates: when on, the daemon periodically checks for a
+    /// newer stable release, swaps the binary, and restarts itself onto it. Off
+    /// by default; enable via `ray install --auto-update` or `ray config set auto-update on`.
+    #[serde(default)]
+    pub auto_update: bool,
+    /// Last release tag the auto-updater attempted (e.g. `v0.2.0`). Persisted so a
+    /// swapped binary that keeps mis-reporting its version can't tight-loop: the
+    /// same target is retried at most once per backoff window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_last_target: Option<String>,
+    /// Unix seconds of the last auto-update attempt, paired with
+    /// `auto_update_last_target` for the backoff guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_last_attempt: Option<i64>,
+    /// Absolute directory where auto-accepted (own-device) files are written.
+    /// `None` falls back to `download_user`, then the operator's ~/Downloads.
+    /// Set via `ray files download-dir <path>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_dir: Option<String>,
+    /// Unix uid that owns auto-accepted files (and whose ~/Downloads receives
+    /// them when `download_dir` is unset). Set via `ray files download-user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_user: Option<u32>,
+    #[serde(default)]
+    pub networks: Vec<NetworkConfig>,
+    /// Closed-network joins queued for coordinator approval, awaiting
+    /// admission. See [`PendingJoinEntry`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_joins: Vec<PendingJoinEntry>,
+    /// Legacy device-cert generation counter (pre-nullifier revocation). No longer
+    /// used for revocation decisions; kept only so old `settings.toml` files parse.
+    #[serde(default)]
+    pub cert_generation: u64,
+    /// Device keys this user has nullified via `ray unpair` (hex `EndpointId`). The
+    /// coordinator's durable nullifier seed: it survives a restart and is unioned
+    /// into every coordinated network's signed blob (`GroupBlob.nullifiers`) at seal
+    /// time, so a listed device's cert is rejected mesh-wide. A device is removed
+    /// here when it re-pairs (re-auth). See `Daemon::unpair`/`reauth_device`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_devices: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            mdns_enabled: true,
+            operator_uid: None,
+            default_hostname: None,
+            contact_secret_key: None,
+            relay: ServerOverride::default(),
+            discovery_dns: ServerOverride::default(),
+            dns_upstreams: ServerOverride::default(),
+            ssh_enabled: false,
+            on_demand: true,
+            ipv6_only: Ipv6Only::default(),
+            idle_timeout_secs: None,
+            auto_update: false,
+            auto_update_last_target: None,
+            auto_update_last_attempt: None,
+            download_dir: None,
+            download_user: None,
+            networks: Vec::new(),
+            pending_joins: Vec::new(),
+            cert_generation: 0,
+            revoked_devices: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Idle timeout for on-demand teardown, falling back to
+    /// [`DEFAULT_IDLE_TIMEOUT_SECS`] when unset.
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.idle_timeout_secs.unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS))
+    }
+}
+
+/// Return this node's contact key, generating and persisting it on first use.
+/// The caller is responsible for `save`-ing the config afterwards (the returned
+/// secret is also written into `config.contact_secret_key`).
+pub fn contact_secret(config: &mut AppConfig) -> SecretKey {
+    if let Some(k) = &config.contact_secret_key {
+        return k.clone();
+    }
+    let secret = SecretKey::generate();
+    config.contact_secret_key = Some(secret.clone());
+    secret
+}
+
+/// Parse the persisted revoked device keys (`revoked_devices`) into
+/// `EndpointId`s, skipping any malformed entry.
+pub fn revoked_device_ids(config: &AppConfig) -> Vec<EndpointId> {
+    config
+        .revoked_devices
+        .iter()
+        .filter_map(|s| s.parse::<EndpointId>().ok())
+        .collect()
+}
+
+/// Rotate this node's contact key, replacing it with a fresh one. The old
+/// contact id stops resolving once its pkarr record TTLs out. The caller must
+/// `save` the config afterwards.
+pub fn rotate_contact_secret(config: &mut AppConfig) -> SecretKey {
+    let secret = SecretKey::generate();
+    config.contact_secret_key = Some(secret.clone());
+    secret
+}
+
+// ---- Storage layout -------------------------------------------------------
+//
+// Config is sharded so a write to one network can never clobber another:
+//
+//   <config_dir>/settings.toml          globals (mdns, operator, default
+//                                        hostname, contact key), secret-bearing
+//   <config_dir>/networks/<name>.toml   one NetworkConfig each, secret-bearing
+//
+// All writes go through `write_atomic` (temp file in the same dir + rename), so
+// a concurrent reader never observes a torn file. This replaces the old single
+// `networks.toml` whose non-atomic full-file rewrites raced under concurrent
+// load-modify-save and silently dropped networks.
+//
+// Linux stores the tree under /etc/rayfish owned root:rayfish (see
+// `config_dir`); secret-bearing files are 0600 root:root, dirs 0750
+// root:rayfish.
+
+const LEGACY_FILE: &str = "networks.toml";
+const SETTINGS_FILE: &str = "settings.toml";
+const NETWORKS_SUBDIR: &str = "networks";
+
+/// Globals persisted to `settings.toml` (everything in [`AppConfig`] except the
+/// per-network entries, which live in their own files).
+///
+/// `Default` gives every field its type-default (so `mdns_enabled` is `false`);
+/// the fresh-install default that actually ships (`mdns` on) is built at the one
+/// `load_in` site with a `mdns_enabled: true` struct-update override.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Settings {
+    #[serde(default = "default_true")]
+    mdns_enabled: bool,
+    #[serde(default)]
+    operator_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_hostname: Option<String>,
+    #[serde(default, with = "option_secret_key_hex")]
+    contact_secret_key: Option<SecretKey>,
+    #[serde(default)]
+    relay: ServerOverride,
+    #[serde(default)]
+    discovery_dns: ServerOverride,
+    #[serde(default)]
+    dns_upstreams: ServerOverride,
+    #[serde(default)]
+    ssh_enabled: bool,
+    #[serde(default = "default_true")]
+    on_demand: bool,
+    #[serde(default, skip_serializing_if = "Ipv6Only::is_auto")]
+    ipv6_only: Ipv6Only,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    auto_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_update_last_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_update_last_attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download_user: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_joins: Vec<PendingJoinEntry>,
+    #[serde(default)]
+    cert_generation: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revoked_devices: Vec<String>,
+}
+
+/// Look up the `rayfish` group's gid (Linux), if the group exists.
+#[cfg(target_os = "linux")]
+fn rayfish_gid() -> Option<u32> {
+    use std::ffi::CString;
+    let name = CString::new("rayfish").ok()?;
+    // SAFETY: getgrnam returns a pointer to a static struct; we copy gr_gid out
+    // immediately before any further libc call could overwrite it.
+    let grp = unsafe { libc::getgrnam(name.as_ptr()) };
+    if grp.is_null() {
+        None
+    } else {
+        Some(unsafe { (*grp).gr_gid })
+    }
+}
+
+/// Best-effort `chown` to root, with group `rayfish` for non-secret paths (or
+/// root for secret ones). No-op off Linux. Silent on failure so the daemon
+/// still starts if the group is missing.
+#[cfg(target_os = "linux")]
+fn set_owner(path: &Path, secret: bool) {
+    let gid = if secret {
+        Some(0)
+    } else {
+        rayfish_gid().or(Some(0))
+    };
+    if let Err(e) = std::os::unix::fs::chown(path, Some(0), gid) {
+        tracing::debug!(path = %path.display(), error = %e, "chown failed (non-fatal)");
+    }
+}
+
+/// Create `dir` (and parents) with restrictive perms: 0750 root:rayfish on
+/// Linux. Idempotent.
+fn ensure_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::fs::set_permissions(dir, Permissions::from_mode(0o750));
+        set_owner(dir, false);
+    }
+    Ok(())
+}
+
+/// Resolve the `RAYFISH_CONFIG_DIR` override from its raw environment value. An
+/// unset *or empty* var means "no override": an exported-but-empty var is a
+/// common shell accident and must not resolve the config tree to the current
+/// directory. Split out from [`config_dir`] so it is testable without touching
+/// the real platform path.
+fn config_dir_override(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    raw.filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
+/// Base directory for all rayfish config + state. Created if missing.
+///
+/// `RAYFISH_CONFIG_DIR` overrides the platform default on every platform. The
+/// daemon and the CLI must agree on it, so setting it for one and not the other
+/// points them at different trees: export it in the service unit (or the daemon's
+/// environment) as well as the shell you run `ray` from.
+///
+/// Platform defaults: Linux `/etc/rayfish` (system service location,
+/// root:rayfish), FreeBSD `/usr/local/etc/rayfish`, macOS the daemon's
+/// `~/Library/Application Support/rayfish` (root-only, and under launchd that
+/// home is `/var/root`, not the home of whoever ran `sudo`), Android the app's
+/// `Context.getFilesDir()` (passed by `ray-mobile`'s `Node::new` through this
+/// same var).
+pub fn config_dir() -> Result<PathBuf> {
+    if let Some(dir) = config_dir_override(std::env::var_os("RAYFISH_CONFIG_DIR")) {
+        ensure_dir(&dir)?;
+        return Ok(dir);
+    }
+    #[cfg(target_os = "linux")]
+    let dir = PathBuf::from("/etc/rayfish");
+    #[cfg(target_os = "freebsd")]
+    let dir = PathBuf::from("/usr/local/etc/rayfish");
+    // Android without the override falls back to a fixed app-private path so the
+    // library still compiles/runs standalone.
+    #[cfg(target_os = "android")]
+    let dir = PathBuf::from("/data/local/tmp/rayfish");
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    let dir = dirs::config_dir()
+        .context("could not determine config directory")?
+        .join("rayfish");
+    ensure_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Reject a network name that can't be a safe single path component (defence in
+/// depth, names are already validated as hostnames elsewhere).
+fn validate_net_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        anyhow::bail!("invalid network name for config file: {name:?}");
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path`: write a sibling temp file, set its
+/// perms/owner, then rename over the target. The rename is atomic on POSIX, so
+/// a concurrent reader sees either the old file or the new one, never a torn
+/// one. `secret` selects 0600 root:root vs 0640 root:rayfish.
+///
+/// Public so every rayfish config writer (identity key, invite ledger, etc.)
+/// shares the same atomic + restrictive-perms guarantees under the config tree.
+pub fn write_file(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
+    let dir = path.parent().context("config path has no parent")?;
+    ensure_dir(dir)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp = dir.join(format!(".{fname}.tmp.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.sync_all().ok();
+    }
+    let mode = if secret { 0o600 } else { 0o640 };
+    let _ = std::fs::set_permissions(&tmp, Permissions::from_mode(mode));
+    #[cfg(target_os = "linux")]
+    set_owner(&tmp, secret);
+    let renamed = std::fs::rename(&tmp, path);
+    if renamed.is_err() {
+        // Clean up the temp file on a failed rename so we don't litter.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    renamed.with_context(|| format!("renaming into {}", path.display()))?;
+    Ok(())
+}
+
+fn write_atomic(path: &Path, contents: &str, secret: bool) -> Result<()> {
+    write_file(path, contents.as_bytes(), secret)
+}
+
+/// Apply restrictive perms/owner to an existing file under the config tree.
+/// For append-mode files (e.g. the audit log) that aren't rewritten via
+/// [`write_file`]. Best-effort.
+pub fn restrict_perms(path: &Path, secret: bool) {
+    let mode = if secret { 0o600 } else { 0o640 };
+    let _ = std::fs::set_permissions(path, Permissions::from_mode(mode));
+    #[cfg(target_os = "linux")]
+    set_owner(path, secret);
+}
+
+/// Linux-only: relocate a pre-`/etc` config tree into `/etc/rayfish` on first
+/// start after the upgrade that moved the location. Earlier Linux builds stored
+/// everything under the daemon's `~/.config/rayfish` (i.e. `/root/.config`); this
+/// moves `secret_key`, `networks.toml`, `firewall.toml`, `invites/`, etc. over so
+/// the node keeps its identity and networks. No-op on macOS (location unchanged)
+/// and once `/etc/rayfish` is populated, and skipped entirely when
+/// `RAYFISH_CONFIG_DIR` is set. Must run before any config/identity read
+/// (called at the top of `build_daemon`).
+pub fn migrate_location() {
+    #[cfg(target_os = "linux")]
+    {
+        // An explicit `RAYFISH_CONFIG_DIR` is a deliberate location, not an
+        // upgrade in progress: never pull `/root/.config/rayfish` into it.
+        if config_dir_override(std::env::var_os("RAYFISH_CONFIG_DIR")).is_some() {
+            return;
+        }
+        let Ok(new) = config_dir() else { return };
+        // Already populated → nothing to relocate.
+        if new.join("secret_key").exists()
+            || new.join(SETTINGS_FILE).exists()
+            || new.join(LEGACY_FILE).exists()
+            || new.join(NETWORKS_SUBDIR).is_dir()
+        {
+            return;
+        }
+        let Some(old) = dirs::config_dir().map(|d| d.join("rayfish")) else {
+            return;
+        };
+        if old == new || !old.is_dir() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&old) else {
+            return;
+        };
+        let mut moved = 0;
+        for e in entries.flatten() {
+            let dest = new.join(e.file_name());
+            // Same-filesystem rename is atomic; if it fails (e.g. EXDEV across
+            // mounts) the entry is left in place and the daemon starts fresh,
+            // logged so the operator can move it by hand.
+            match std::fs::rename(e.path(), &dest) {
+                Ok(()) => moved += 1,
+                Err(err) => {
+                    tracing::warn!(entry = ?e.path(), error = %err, "could not relocate config entry into /etc/rayfish")
+                }
+            }
+        }
+        if moved > 0 {
+            // Lock the relocated tree down: secrets keep old, possibly-loose perms
+            // (older builds wrote the key without restricting it). Be conservative
+            // by using 0600 everything; later targeted writes relax non-secret files.
+            if let Ok(entries) = std::fs::read_dir(&new) {
+                for e in entries.flatten() {
+                    if e.path().is_file() {
+                        restrict_perms(&e.path(), true);
+                    }
+                }
+            }
+            tracing::info!(from = %old.display(), to = %new.display(), entries = moved, "relocated config tree to /etc/rayfish");
+        }
+    }
+}
+
+/// One-time migration: split a legacy single `networks.toml` into the sharded
+/// layout, keeping the original as `networks.toml.bak` (never deleted).
+fn migrate_legacy(dir: &Path) -> Result<()> {
+    let legacy = dir.join(LEGACY_FILE);
+    if !legacy.exists() {
+        return Ok(());
+    }
+    let contents = std::fs::read_to_string(&legacy).context("reading legacy networks.toml")?;
+    let old: AppConfig = toml::from_str(&contents).context("parsing legacy networks.toml")?;
+
+    save_settings_in(dir, &old)?;
+    for net in &old.networks {
+        save_network_in(dir, net)?;
+    }
+
+    let bak = dir.join("networks.toml.bak");
+    std::fs::rename(&legacy, &bak)
+        .with_context(|| format!("renaming legacy config to {}", bak.display()))?;
+    tracing::info!(backup = %bak.display(), networks = old.networks.len(), "migrated legacy config to per-network files");
+    Ok(())
+}
+
+/// Load the full config, assembling it from `settings.toml` + `networks/*.toml`.
+/// Returns a default config if nothing is stored yet. Runs the legacy migration
+/// on first call after an upgrade.
+pub fn load() -> Result<AppConfig> {
+    let dir = config_dir()?;
+    migrate_legacy(&dir)?;
+    load_in(&dir)
+}
+
+fn load_in(dir: &Path) -> Result<AppConfig> {
+    let settings_path = dir.join(SETTINGS_FILE);
+    let settings: Settings = if settings_path.exists() {
+        let s = std::fs::read_to_string(&settings_path).context("reading settings.toml")?;
+        toml::from_str(&s).context("parsing settings.toml")?
+    } else {
+        // Fresh install: mDNS discovery is on by default, everything else is the
+        // type-default.
+        Settings {
+            mdns_enabled: true,
+            ..Default::default()
+        }
+    };
+
+    let mut networks = Vec::new();
+    let ndir = dir.join(NETWORKS_SUBDIR);
+    if ndir.is_dir() {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&ndir)
+            .with_context(|| format!("reading {}", ndir.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "toml").unwrap_or(false))
+            .collect();
+        paths.sort();
+        for p in paths {
+            let s =
+                std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            // Atomic writes make a torn file unreachable, but be defensive: skip
+            // an unparseable network rather than failing the whole load.
+            match toml::from_str::<NetworkConfig>(&s) {
+                Ok(nc) => networks.push(nc),
+                Err(e) => {
+                    tracing::warn!(path = %p.display(), error = %e, "skipping unreadable network config")
+                }
+            }
+        }
+    }
+
+    Ok(AppConfig {
+        mdns_enabled: settings.mdns_enabled,
+        operator_uid: settings.operator_uid,
+        default_hostname: settings.default_hostname,
+        contact_secret_key: settings.contact_secret_key,
+        relay: settings.relay,
+        discovery_dns: settings.discovery_dns,
+        dns_upstreams: settings.dns_upstreams,
+        ssh_enabled: settings.ssh_enabled,
+        on_demand: settings.on_demand,
+        ipv6_only: settings.ipv6_only,
+        idle_timeout_secs: settings.idle_timeout_secs,
+        auto_update: settings.auto_update,
+        auto_update_last_target: settings.auto_update_last_target,
+        auto_update_last_attempt: settings.auto_update_last_attempt,
+        download_dir: settings.download_dir,
+        download_user: settings.download_user,
+        networks,
+        pending_joins: settings.pending_joins,
+        cert_generation: settings.cert_generation,
+        revoked_devices: settings.revoked_devices,
+    })
+}
+
+/// Persist the global settings (`settings.toml`) only. Does not touch networks.
+pub fn save_settings(config: &AppConfig) -> Result<()> {
+    save_settings_in(&config_dir()?, config)
+}
+
+fn save_settings_in(dir: &Path, config: &AppConfig) -> Result<()> {
+    let settings = Settings {
+        mdns_enabled: config.mdns_enabled,
+        operator_uid: config.operator_uid,
+        default_hostname: config.default_hostname.clone(),
+        contact_secret_key: config.contact_secret_key.clone(),
+        relay: config.relay.clone(),
+        discovery_dns: config.discovery_dns.clone(),
+        dns_upstreams: config.dns_upstreams.clone(),
+        ssh_enabled: config.ssh_enabled,
+        on_demand: config.on_demand,
+        ipv6_only: config.ipv6_only,
+        idle_timeout_secs: config.idle_timeout_secs,
+        auto_update: config.auto_update,
+        auto_update_last_target: config.auto_update_last_target.clone(),
+        auto_update_last_attempt: config.auto_update_last_attempt,
+        download_dir: config.download_dir.clone(),
+        download_user: config.download_user,
+        pending_joins: config.pending_joins.clone(),
+        cert_generation: config.cert_generation,
+        revoked_devices: config.revoked_devices.clone(),
+    };
+    let path = dir.join(SETTINGS_FILE);
+    let contents = toml::to_string_pretty(&settings).context("serializing settings")?;
+    // Secret-bearing: holds the contact key.
+    write_atomic(&path, &contents, true)
+}
+
+/// Record a queued join so its background retry survives a daemon restart.
+/// Idempotent: a second call with the same key updates the stored name but
+/// does not duplicate the entry.
+pub fn add_pending_join(entry: PendingJoinEntry) -> Result<()> {
+    add_pending_join_in(&config_dir()?, entry)
+}
+
+fn add_pending_join_in(dir: &Path, entry: PendingJoinEntry) -> Result<()> {
+    let mut cfg = load_in(dir)?;
+    if let Some(existing) = cfg
+        .pending_joins
+        .iter_mut()
+        .find(|e| e.network_key == entry.network_key)
+    {
+        existing.name = entry.name;
+    } else {
+        cfg.pending_joins.push(entry);
+    }
+    save_settings_in(dir, &cfg)
+}
+
+/// Drop a pending-join marker once the network is admitted (or abandoned).
+pub fn remove_pending_join(network_key: &str) -> Result<()> {
+    remove_pending_join_in(&config_dir()?, network_key)
+}
+
+fn remove_pending_join_in(dir: &Path, network_key: &str) -> Result<()> {
+    let mut cfg = load_in(dir)?;
+    let before = cfg.pending_joins.len();
+    cfg.pending_joins.retain(|e| e.network_key != network_key);
+    if cfg.pending_joins.len() != before {
+        save_settings_in(dir, &cfg)?;
+    }
+    Ok(())
+}
+
+/// Persist a single network to `networks/<name>.toml`. Touches only that file,
+/// so concurrent saves of distinct networks can never clobber one another.
+pub fn save_network(net: &NetworkConfig) -> Result<()> {
+    save_network_in(&config_dir()?, net)
+}
+
+fn save_network_in(dir: &Path, net: &NetworkConfig) -> Result<()> {
+    validate_net_name(&net.name)?;
+    let ndir = dir.join(NETWORKS_SUBDIR);
+    let path = ndir.join(format!("{}.toml", net.name));
+    let contents = toml::to_string_pretty(net).context("serializing network config")?;
+    // Secret-bearing: holds the per-network coordinator secret key.
+    write_atomic(&path, &contents, true)
+}
+
+/// Load a single network's config, if present.
+pub fn load_network(name: &str) -> Result<Option<NetworkConfig>> {
+    load_network_in(&config_dir()?, name)
+}
+
+fn load_network_in(dir: &Path, name: &str) -> Result<Option<NetworkConfig>> {
+    validate_net_name(name)?;
+    let path = dir.join(NETWORKS_SUBDIR).join(format!("{name}.toml"));
+    if !path.exists() {
+        return Ok(None);
+    }
+    let s =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(Some(
+        toml::from_str(&s).with_context(|| format!("parsing {}", path.display()))?,
+    ))
+}
+
+/// Delete a single network's config file. Returns true if it existed.
+pub fn delete_network(name: &str) -> Result<bool> {
+    delete_network_in(&config_dir()?, name)
+}
+
+fn delete_network_in(dir: &Path, name: &str) -> Result<bool> {
+    validate_net_name(name)?;
+    let path = dir.join(NETWORKS_SUBDIR).join(format!("{name}.toml"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+/// Add or update a network in the config. If a network with the same name
+/// already exists, it is replaced.
+pub fn upsert_network(config: &mut AppConfig, network: NetworkConfig) {
+    if let Some(existing) = config.networks.iter_mut().find(|n| n.name == network.name) {
+        *existing = network;
+    } else {
+        config.networks.push(network);
+    }
+}
+
+/// Remove a network by name. Returns true if it was found and removed.
+pub fn remove_network(config: &mut AppConfig, name: &str) -> bool {
+    let before = config.networks.len();
+    config.networks.retain(|n| n.name != name);
+    config.networks.len() < before
+}
+
+/// Process-wide lock serializing tests that mutate `RAYFISH_CONFIG_DIR` (or any
+/// other env var read by [`config_dir`]), since lib tests share one process and
+/// run on parallel threads. Shared across test modules (`identity`, `daemon`)
+/// so none of them observe a `RAYFISH_CONFIG_DIR` value set by a concurrent test.
+#[cfg(test)]
+pub(crate) static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::EndpointId;
+
+    fn test_id(seed: u8) -> EndpointId {
+        let mut key_bytes = [0u8; 32];
+        key_bytes[0] = seed;
+        SecretKey::from(key_bytes).public()
+    }
+
+    /// A bare `ray config get` used to print a hand-kept list of five keys, so a
+    /// new setting was reachable but invisible. It now lists the whole enum.
+    #[test]
+    fn the_bare_listing_covers_every_global_key() {
+        let rows = config_get(&AppConfig::default(), None);
+        let names: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
+        for k in settings::GlobalKey::ALL {
+            assert!(names.contains(&k.name()), "{} not listed", k.name());
+        }
+        assert_eq!(rows.len(), settings::GlobalKey::ALL.len());
+    }
+
+    #[test]
+    fn config_dir_override_ignores_unset_and_empty() {
+        use std::ffi::OsString;
+
+        assert_eq!(config_dir_override(None), None);
+        // An exported-but-empty var must not resolve the tree to `""` (which
+        // `create_dir_all` would reject) or to the process's cwd.
+        assert_eq!(config_dir_override(Some(OsString::new())), None);
+        assert_eq!(
+            config_dir_override(Some(OsString::from("/srv/rayfish"))),
+            Some(PathBuf::from("/srv/rayfish"))
+        );
+    }
+
+    #[test]
+    fn test_serialize_roundtrip() {
+        let config = AppConfig {
+            networks: vec![
+                NetworkConfig {
+                    name: "gaming".to_string(),
+                    group_mode: GroupMode::Open,
+                    my_ip: Some(Ipv4Addr::new(100, 64, 10, 5)),
+                    members: vec![
+                        MemberEntry {
+                            identity: test_id(2),
+                            ip: Ipv4Addr::new(100, 64, 5, 3),
+                            is_coordinator: true,
+                            hostname: None,
+                        },
+                        MemberEntry {
+                            identity: test_id(3),
+                            ip: Ipv4Addr::new(100, 64, 10, 5),
+                            is_coordinator: false,
+                            hostname: None,
+                        },
+                    ],
+                    approved: vec![],
+                    network_secret_key: None,
+                    network_public_key: None,
+                    my_hostname: None,
+                    pending_hostname: None,
+                    transport: None,
+                    auto_accept_firewall: false,
+                    auto_accept_files: false,
+                    admins: vec![],
+                    direct: false,
+                    direct_peer: None,
+                    ssh_allow: vec![],
+                    aliases: BTreeMap::new(),
+                    ephemeral_ttl_secs: None,
+                    exit_allow: vec![],
+                    exit_node_use: None,
+                },
+                NetworkConfig {
+                    name: "work".to_string(),
+                    group_mode: GroupMode::Restricted,
+                    my_ip: None,
+                    members: vec![],
+                    approved: vec![],
+                    network_secret_key: None,
+                    network_public_key: None,
+                    my_hostname: None,
+                    pending_hostname: None,
+                    transport: None,
+                    auto_accept_firewall: false,
+                    auto_accept_files: false,
+                    admins: vec![],
+                    direct: false,
+                    direct_peer: None,
+                    ssh_allow: vec![],
+                    aliases: BTreeMap::new(),
+                    ephemeral_ttl_secs: None,
+                    exit_allow: vec![],
+                    exit_node_use: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.networks.len(), 2);
+        assert_eq!(parsed.networks[0].name, "gaming");
+        assert_eq!(parsed.networks[0].members.len(), 2);
+        assert_eq!(parsed.networks[1].name, "work");
+    }
+
+    #[test]
+    fn test_deserialize_empty() {
+        let config: AppConfig = toml::from_str("").unwrap();
+        assert!(config.networks.is_empty());
+    }
+
+    #[test]
+    fn test_upsert_new() {
+        let mut config = AppConfig::default();
+        let net = NetworkConfig {
+            name: "test".to_string(),
+            group_mode: GroupMode::Open,
+            my_ip: Some(Ipv4Addr::new(100, 64, 10, 5)),
+            members: vec![],
+            approved: vec![],
+            network_secret_key: None,
+            network_public_key: None,
+            my_hostname: None,
+            pending_hostname: None,
+            transport: None,
+            auto_accept_firewall: false,
+            auto_accept_files: false,
+            admins: vec![],
+            direct: false,
+            direct_peer: None,
+            ssh_allow: vec![],
+            aliases: BTreeMap::new(),
+            ephemeral_ttl_secs: None,
+            exit_allow: vec![],
+            exit_node_use: None,
+        };
+        upsert_network(&mut config, net);
+        assert_eq!(config.networks.len(), 1);
+        assert_eq!(config.networks[0].name, "test");
+        assert_eq!(config.networks[0].group_mode, GroupMode::Open);
+    }
+
+    #[test]
+    fn test_upsert_replaces_existing() {
+        let mut config = AppConfig {
+            networks: vec![NetworkConfig {
+                name: "test".to_string(),
+                group_mode: GroupMode::Restricted,
+                my_ip: None,
+                members: vec![],
+                approved: vec![],
+                network_secret_key: None,
+                network_public_key: None,
+                my_hostname: None,
+                pending_hostname: None,
+                transport: None,
+                auto_accept_firewall: false,
+                auto_accept_files: false,
+                admins: vec![],
+                direct: false,
+                direct_peer: None,
+                ssh_allow: vec![],
+                aliases: BTreeMap::new(),
+                ephemeral_ttl_secs: None,
+                exit_allow: vec![],
+                exit_node_use: None,
+            }],
+            ..Default::default()
+        };
+        let updated = NetworkConfig {
+            name: "test".to_string(),
+            group_mode: GroupMode::Open,
+            my_ip: Some(Ipv4Addr::new(100, 64, 10, 5)),
+            members: vec![],
+            approved: vec![],
+            network_secret_key: None,
+            network_public_key: None,
+            my_hostname: None,
+            pending_hostname: None,
+            transport: None,
+            auto_accept_firewall: false,
+            auto_accept_files: false,
+            admins: vec![],
+            direct: false,
+            direct_peer: None,
+            ssh_allow: vec![],
+            aliases: BTreeMap::new(),
+            ephemeral_ttl_secs: None,
+            exit_allow: vec![],
+            exit_node_use: None,
+        };
+        upsert_network(&mut config, updated.clone());
+        assert_eq!(config.networks.len(), 1);
+        assert_eq!(config.networks[0].group_mode, GroupMode::Open);
+        assert_eq!(
+            config.networks[0].my_ip,
+            Some(Ipv4Addr::new(100, 64, 10, 5))
+        );
+    }
+
+    #[test]
+    fn test_remove_network() {
+        let mut config = AppConfig {
+            networks: vec![
+                NetworkConfig {
+                    name: "keep".to_string(),
+                    group_mode: GroupMode::Restricted,
+                    my_ip: None,
+                    members: vec![],
+                    approved: vec![],
+                    network_secret_key: None,
+                    network_public_key: None,
+                    my_hostname: None,
+                    pending_hostname: None,
+                    transport: None,
+                    auto_accept_firewall: false,
+                    auto_accept_files: false,
+                    admins: vec![],
+                    direct: false,
+                    direct_peer: None,
+                    ssh_allow: vec![],
+                    aliases: BTreeMap::new(),
+                    ephemeral_ttl_secs: None,
+                    exit_allow: vec![],
+                    exit_node_use: None,
+                },
+                NetworkConfig {
+                    name: "remove-me".to_string(),
+                    group_mode: GroupMode::Restricted,
+                    my_ip: None,
+                    members: vec![],
+                    approved: vec![],
+                    network_secret_key: None,
+                    network_public_key: None,
+                    my_hostname: None,
+                    pending_hostname: None,
+                    transport: None,
+                    auto_accept_firewall: false,
+                    auto_accept_files: false,
+                    admins: vec![],
+                    direct: false,
+                    direct_peer: None,
+                    ssh_allow: vec![],
+                    aliases: BTreeMap::new(),
+                    ephemeral_ttl_secs: None,
+                    exit_allow: vec![],
+                    exit_node_use: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(remove_network(&mut config, "remove-me"));
+        assert_eq!(config.networks.len(), 1);
+        assert_eq!(config.networks[0].name, "keep");
+    }
+
+    #[test]
+    fn test_remove_nonexistent() {
+        let mut config = AppConfig::default();
+        assert!(!remove_network(&mut config, "nope"));
+    }
+
+    #[test]
+    fn test_serialize_with_approved() {
+        let id1 = test_id(1);
+        let id2 = test_id(2);
+        let config = AppConfig {
+            networks: vec![NetworkConfig {
+                name: "gaming".to_string(),
+                group_mode: GroupMode::Restricted,
+                my_ip: Some(Ipv4Addr::new(100, 64, 10, 5)),
+                members: vec![MemberEntry {
+                    identity: id1,
+                    ip: Ipv4Addr::new(100, 64, 5, 3),
+                    is_coordinator: true,
+                    hostname: None,
+                }],
+                approved: vec![ApprovedConfigEntry {
+                    identity: id2,
+                    ip: Ipv4Addr::new(100, 64, 12, 34),
+                    hostname: None,
+                }],
+                network_secret_key: None,
+                network_public_key: None,
+                my_hostname: None,
+                pending_hostname: None,
+                transport: None,
+                auto_accept_firewall: false,
+                auto_accept_files: false,
+                admins: vec![],
+                direct: false,
+                direct_peer: None,
+                ssh_allow: vec![],
+                aliases: BTreeMap::new(),
+                ephemeral_ttl_secs: None,
+                exit_allow: vec![],
+                exit_node_use: None,
+            }],
+            ..Default::default()
+        };
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.networks[0].approved.len(), 1);
+        assert_eq!(parsed.networks[0].approved[0].identity, id2);
+    }
+
+    #[test]
+    fn test_serialize_with_network_key() {
+        let secret = SecretKey::generate();
+        let public = secret.public();
+        let config = AppConfig {
+            networks: vec![NetworkConfig {
+                name: "gaming".to_string(),
+                group_mode: GroupMode::Restricted,
+                my_ip: Some(Ipv4Addr::new(100, 64, 10, 5)),
+                members: vec![],
+                approved: vec![],
+                network_secret_key: Some(secret.clone()),
+                network_public_key: Some(public),
+                my_hostname: None,
+                pending_hostname: None,
+                transport: None,
+                auto_accept_firewall: false,
+                auto_accept_files: false,
+                admins: vec![],
+                direct: false,
+                direct_peer: None,
+                ssh_allow: vec![],
+                aliases: BTreeMap::new(),
+                ephemeral_ttl_secs: None,
+                exit_allow: vec![],
+                exit_node_use: None,
+            }],
+            ..Default::default()
+        };
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(parsed.networks[0].network_public_key, Some(public));
+        assert!(parsed.networks[0].network_secret_key.is_some());
+    }
+
+    #[test]
+    fn test_contact_secret_generate_and_persist() {
+        let mut config = AppConfig::default();
+        assert!(config.contact_secret_key.is_none());
+        let first = contact_secret(&mut config);
+        // Stable across calls once generated.
+        let second = contact_secret(&mut config);
+        assert_eq!(first.public(), second.public());
+        // Survives a serialize roundtrip.
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(
+            parsed.contact_secret_key.map(|k| k.public()),
+            Some(first.public())
+        );
+        // Rotation yields a different key.
+        let rotated = rotate_contact_secret(&mut config);
+        assert_ne!(rotated.public(), first.public());
+    }
+
+    #[test]
+    fn test_direct_flag_default_false() {
+        let toml_str = r#"
+[[networks]]
+name = "dario-alice"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        assert!(!config.networks[0].direct);
+    }
+
+    #[test]
+    fn test_deserialize_minimal() {
+        let toml_str = r#"
+[[networks]]
+name = "test"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.networks.len(), 1);
+        assert_eq!(config.networks[0].name, "test");
+        assert_eq!(config.networks[0].group_mode, GroupMode::Restricted);
+        assert!(config.networks[0].members.is_empty());
+        assert!(config.networks[0].approved.is_empty());
+        assert!(config.networks[0].network_secret_key.is_none());
+        assert!(config.networks[0].network_public_key.is_none());
+    }
+
+    #[test]
+    fn ephemeral_ttl_roundtrips_and_defaults_none() {
+        let mut n = net("eph");
+        n.ephemeral_ttl_secs = Some(3600);
+        let text = toml::to_string(&n).unwrap();
+        let back: NetworkConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.ephemeral_ttl_secs, Some(3600));
+        // A config written before the field existed omits the key -> None.
+        let minimal: NetworkConfig = toml::from_str("name = \"x\"").unwrap();
+        assert_eq!(minimal.ephemeral_ttl_secs, None);
+    }
+
+    fn net(name: &str) -> NetworkConfig {
+        NetworkConfig {
+            name: name.to_string(),
+            group_mode: GroupMode::Restricted,
+            my_ip: None,
+            my_hostname: None,
+            pending_hostname: None,
+            members: vec![],
+            approved: vec![],
+            network_secret_key: Some(SecretKey::generate()),
+            network_public_key: None,
+            transport: None,
+            auto_accept_firewall: false,
+            auto_accept_files: false,
+            admins: vec![],
+            direct: false,
+            direct_peer: None,
+            ssh_allow: vec![],
+            aliases: BTreeMap::new(),
+            ephemeral_ttl_secs: None,
+            exit_allow: vec![],
+            exit_node_use: None,
+        }
+    }
+
+    #[test]
+    fn per_network_roundtrip_and_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        save_network_in(dir, &net("homelab")).unwrap();
+        save_network_in(dir, &net("genesis")).unwrap();
+        save_settings_in(
+            dir,
+            &AppConfig {
+                default_hostname: Some("dario".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let loaded = load_in(dir).unwrap();
+        assert_eq!(loaded.networks.len(), 2);
+        assert_eq!(loaded.default_hostname.as_deref(), Some("dario"));
+
+        // Single-network load.
+        assert!(load_network_in(dir, "homelab").unwrap().is_some());
+        assert!(load_network_in(dir, "absent").unwrap().is_none());
+
+        // Deleting one leaves the other untouched.
+        assert!(delete_network_in(dir, "homelab").unwrap());
+        assert!(!delete_network_in(dir, "homelab").unwrap());
+        let after = load_in(dir).unwrap();
+        assert_eq!(after.networks.len(), 1);
+        assert_eq!(after.networks[0].name, "genesis");
+    }
+
+    #[test]
+    fn settings_download_fields_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let cfg = AppConfig {
+            download_dir: Some("/srv/incoming".to_string()),
+            download_user: Some(1000),
+            ..Default::default()
+        };
+        save_settings_in(dir, &cfg).unwrap();
+
+        let loaded = load_in(dir).unwrap();
+        assert_eq!(loaded.download_dir.as_deref(), Some("/srv/incoming"));
+        assert_eq!(loaded.download_user, Some(1000));
+    }
+
+    #[test]
+    fn settings_download_fields_default_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        // No settings.toml written: fields default to None.
+        let loaded = load_in(tmp.path()).unwrap();
+        assert_eq!(loaded.download_dir, None);
+        assert_eq!(loaded.download_user, None);
+    }
+
+    #[test]
+    fn network_aliases_roundtrip_and_default_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // A network with aliases persists them across a save/load cycle.
+        let mut n = net("homelab");
+        n.aliases.insert("alice".into(), "id-alice".into());
+        n.aliases.insert("bob".into(), "id-bob".into());
+        save_network_in(dir, &n).unwrap();
+        let loaded = load_network_in(dir, "homelab").unwrap().unwrap();
+        assert_eq!(
+            loaded.aliases.get("alice").map(String::as_str),
+            Some("id-alice")
+        );
+        assert_eq!(
+            loaded.aliases.get("bob").map(String::as_str),
+            Some("id-bob")
+        );
+
+        // A network with no aliases omits the key; loading a toml without it
+        // defaults to an empty map (backward compatible with pre-alias configs).
+        let plain = net("genesis");
+        assert!(plain.aliases.is_empty());
+        let toml = ::toml::to_string(&plain).unwrap();
+        assert!(
+            !toml.contains("aliases"),
+            "empty aliases must not be serialized"
+        );
+        let back: NetworkConfig = ::toml::from_str(&toml).unwrap();
+        assert!(back.aliases.is_empty());
+    }
+
+    #[test]
+    fn settings_roundtrip_server_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // A fresh dir (no settings.toml) loads all three overrides as unset.
+        let fresh = load_in(dir).unwrap();
+        assert!(fresh.relay.is_unset());
+        assert!(fresh.discovery_dns.is_unset());
+        assert!(fresh.dns_upstreams.is_unset());
+
+        let cfg = AppConfig {
+            relay: ServerOverride {
+                servers: vec!["http://r:1".into()],
+                replace: true,
+            },
+            dns_upstreams: ServerOverride {
+                servers: vec!["1.1.1.1".into()],
+                replace: false,
+            },
+            ..Default::default()
+        };
+        save_settings_in(dir, &cfg).unwrap();
+
+        let loaded = load_in(dir).unwrap();
+        assert_eq!(loaded.relay, cfg.relay);
+        assert_eq!(loaded.dns_upstreams, cfg.dns_upstreams);
+        assert!(loaded.discovery_dns.is_unset());
+    }
+
+    #[test]
+    fn relay_urls_expands_rayfish_preset() {
+        let o = ServerOverride {
+            servers: vec!["rayfish".into()],
+            replace: false,
+        };
+        assert_eq!(
+            relay_urls(&o).unwrap(),
+            vec![RELAY_PRESET_RAYFISH.to_string()]
+        );
+        let d = ServerOverride {
+            servers: vec!["rayfish".into()],
+            replace: false,
+        };
+        assert_eq!(
+            discovery_urls(&d).unwrap(),
+            vec![DISCOVERY_PRESET_RAYFISH.to_string()]
+        );
+    }
+
+    #[test]
+    fn url_entry_rejects_bad() {
+        assert!(
+            relay_urls(&ServerOverride {
+                servers: vec!["ftp://x".into()],
+                replace: false
+            })
+            .is_err()
+        );
+        assert!(
+            relay_urls(&ServerOverride {
+                servers: vec!["not a url".into()],
+                replace: false
+            })
+            .is_err()
+        );
+        // A real http URL passes through unchanged.
+        let ok = ServerOverride {
+            servers: vec!["http://r:1".into()],
+            replace: false,
+        };
+        assert_eq!(relay_urls(&ok).unwrap(), vec!["http://r:1".to_string()]);
+    }
+
+    #[test]
+    fn resolve_upstreams_augment_and_replace() {
+        let captured = vec![Ipv4Addr::new(192, 168, 1, 1)];
+        let one = Ipv4Addr::new(1, 1, 1, 1);
+
+        // Unset: captured unchanged.
+        assert_eq!(
+            resolve_upstreams(&ServerOverride::default(), captured.clone()),
+            captured
+        );
+
+        // Augment: custom first, then captured.
+        let aug = ServerOverride {
+            servers: vec!["1.1.1.1".into()],
+            replace: false,
+        };
+        assert_eq!(
+            resolve_upstreams(&aug, captured.clone()),
+            vec![one, captured[0]]
+        );
+
+        // Replace: custom only.
+        let rep = ServerOverride {
+            servers: vec!["1.1.1.1".into()],
+            replace: true,
+        };
+        assert_eq!(resolve_upstreams(&rep, captured.clone()), vec![one]);
+    }
+
+    #[test]
+    fn config_set_n0_resets() {
+        let mut cfg = AppConfig::default();
+        config_set(&mut cfg, settings::GlobalKey::Relay, "rayfish", true).unwrap();
+        assert!(!cfg.relay.is_unset());
+        config_set(&mut cfg, settings::GlobalKey::Relay, "n0", false).unwrap();
+        assert!(cfg.relay.is_unset());
+    }
+
+    /// `ipv6_only` has to survive the settings.toml round trip, or the daemon
+    /// would come back dual-stack after the restart the mode requires.
+    #[test]
+    fn ipv6_only_persists_through_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        config_set(&mut cfg, settings::GlobalKey::Ipv6Only, "on", false).unwrap();
+        save_settings_in(dir.path(), &cfg).unwrap();
+        assert_eq!(load_in(dir.path()).unwrap().ipv6_only, Ipv6Only::On);
+    }
+
+    /// `auto` is the absence of the key, so it must not be written: an older
+    /// daemon reading the file would reject a non-boolean value, and a written
+    /// `false` would silently mean "refuse to start next to another VPN".
+    #[test]
+    fn auto_ipv6_only_is_not_written_to_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        config_set(&mut cfg, settings::GlobalKey::Ipv6Only, "auto", false).unwrap();
+        save_settings_in(dir.path(), &cfg).unwrap();
+
+        let raw = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(!raw.contains("ipv6_only"), "auto wrote a value: {raw}");
+        assert_eq!(load_in(dir.path()).unwrap().ipv6_only, Ipv6Only::Auto);
+    }
+
+    /// A settings.toml written before the tri-state names a bare boolean, and it
+    /// still has to mean what it meant then.
+    #[test]
+    fn a_stored_boolean_still_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(SETTINGS_FILE), "ipv6_only = true\n").unwrap();
+        assert_eq!(load_in(dir.path()).unwrap().ipv6_only, Ipv6Only::On);
+
+        std::fs::write(dir.path().join(SETTINGS_FILE), "ipv6_only = false\n").unwrap();
+        assert_eq!(load_in(dir.path()).unwrap().ipv6_only, Ipv6Only::Off);
+
+        // And the string form every write since produces.
+        std::fs::write(dir.path().join(SETTINGS_FILE), "ipv6_only = \"on\"\n").unwrap();
+        assert_eq!(load_in(dir.path()).unwrap().ipv6_only, Ipv6Only::On);
+    }
+
+    #[test]
+    fn config_set_dns_upstreams_rejects_non_ip() {
+        let mut cfg = AppConfig::default();
+        assert!(
+            config_set(
+                &mut cfg,
+                settings::GlobalKey::DnsUpstreams,
+                "1.1.1.1",
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            config_set(
+                &mut cfg,
+                settings::GlobalKey::DnsUpstreams,
+                "not-an-ip",
+                false
+            )
+            .is_err()
+        );
+        // rayfish is not a valid upstream keyword.
+        assert!(
+            config_set(
+                &mut cfg,
+                settings::GlobalKey::DnsUpstreams,
+                "rayfish",
+                false
+            )
+            .is_err()
+        );
+    }
+
+    // Regression for the bug that prompted this change: concurrent saves of
+    // distinct networks used to clobber one another through a single
+    // non-atomic `networks.toml`. With one file per network they cannot.
+    #[test]
+    fn concurrent_saves_do_not_clobber() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        const N: usize = 24;
+
+        std::thread::scope(|s| {
+            for i in 0..N {
+                let dir = dir.clone();
+                s.spawn(move || {
+                    save_network_in(&dir, &net(&format!("net-{i}"))).unwrap();
+                });
+            }
+        });
+
+        let loaded = load_in(&dir).unwrap();
+        assert_eq!(
+            loaded.networks.len(),
+            N,
+            "all concurrent saves must survive"
+        );
+    }
+
+    #[test]
+    fn migrate_legacy_splits_and_backs_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // Write a legacy single-file config (the pre-shard format).
+        let legacy = AppConfig {
+            default_hostname: Some("dario".into()),
+            networks: vec![net("homelab"), net("genesis")],
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join(LEGACY_FILE),
+            toml::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        migrate_legacy(dir).unwrap();
+
+        // Legacy file preserved as a backup, original gone.
+        assert!(!dir.join(LEGACY_FILE).exists());
+        assert!(dir.join("networks.toml.bak").exists());
+
+        // Both networks + globals are now in the sharded layout.
+        let loaded = load_in(dir).unwrap();
+        assert_eq!(loaded.networks.len(), 2);
+        assert_eq!(loaded.default_hostname.as_deref(), Some("dario"));
+
+        // Idempotent: a second migrate (no legacy file) is a no-op.
+        migrate_legacy(dir).unwrap();
+        assert_eq!(load_in(dir).unwrap().networks.len(), 2);
+    }
+
+    #[test]
+    fn rejects_unsafe_network_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(save_network_in(dir, &net("../escape")).is_err());
+        assert!(load_network_in(dir, "a/b").is_err());
+    }
+
+    #[test]
+    fn pending_join_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // Start from an empty settings file.
+        save_settings_in(dir, &AppConfig::default()).unwrap();
+
+        add_pending_join_in(
+            dir,
+            PendingJoinEntry {
+                network_key: "abc123".to_string(),
+                name: Some("homelab".to_string()),
+            },
+        )
+        .unwrap();
+
+        let loaded = load_in(dir).unwrap();
+        assert_eq!(loaded.pending_joins.len(), 1);
+        assert_eq!(loaded.pending_joins[0].network_key, "abc123");
+
+        // Adding the same key again does not duplicate it.
+        add_pending_join_in(
+            dir,
+            PendingJoinEntry {
+                network_key: "abc123".to_string(),
+                name: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(load_in(dir).unwrap().pending_joins.len(), 1);
+
+        remove_pending_join_in(dir, "abc123").unwrap();
+        assert!(load_in(dir).unwrap().pending_joins.is_empty());
+    }
+}

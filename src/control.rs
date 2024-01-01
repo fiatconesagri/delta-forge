@@ -1,0 +1,997 @@
+//! Length-prefixed msgpack control protocol over QUIC bidirectional streams.
+//!
+//! Each message is encoded as a 4-byte big-endian length prefix followed by a msgpack body.
+//! Control messages manage membership (join, approve, sync) and mesh topology (hello, reconnect).
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+
+use anyhow::{Context, Result};
+use iroh::endpoint::{RecvStream, SendStream};
+use iroh::{EndpointId, SecretKey, Signature};
+use serde::{Deserialize, Serialize};
+
+use crate::membership::{ApprovedEntry, Member};
+
+/// Certificate proving a device belongs to a user identity.
+///
+/// The user's private key signs the device's public key. Any peer can verify
+/// the binding using only the user's public key.
+///
+/// `generation` is the cert's issuance epoch (`ray unpair`). A user publishes a
+/// current "floor" generation to pkarr; verifiers reject any cert below it, so a
+/// bump revokes every device at once and the ones you keep are re-issued fresh
+/// certs at the new generation. The signature covers the generation, so it can't
+/// be edited to jump the floor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCert {
+    pub user_identity: EndpointId,
+    pub device_key: EndpointId,
+    /// Issuance epoch. `0` for certs minted before the epoch scheme existed
+    /// (back-compat) and for the pre-rotation baseline.
+    #[serde(default)]
+    pub generation: u64,
+    pub signature: Signature,
+}
+
+impl DeviceCert {
+    /// Bytes the signature covers. For `generation == 0` this is the device key
+    /// alone, exactly the pre-epoch scheme, so certs issued before this field
+    /// existed (deserialized as generation 0) still verify. For `generation > 0`
+    /// the little-endian generation is appended, binding it into the signature.
+    fn signing_bytes(device_pubkey: &EndpointId, generation: u64) -> Vec<u8> {
+        let mut bytes = device_pubkey.as_bytes().to_vec();
+        if generation > 0 {
+            bytes.extend_from_slice(&generation.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn create(user_secret: &SecretKey, device_pubkey: &EndpointId, generation: u64) -> Self {
+        let signature = user_secret.sign(&Self::signing_bytes(device_pubkey, generation));
+        Self {
+            user_identity: user_secret.public(),
+            device_key: *device_pubkey,
+            generation,
+            signature,
+        }
+    }
+
+    pub fn verify(&self) -> bool {
+        self.user_identity
+            .verify(
+                &Self::signing_bytes(&self.device_key, self.generation),
+                &self.signature,
+            )
+            .is_ok()
+    }
+}
+
+/// One of the primary's networks, shared during pairing so the new device can
+/// auto-join it. `network_key` is the network public key (bare room id) as a
+/// hex string; no secret is shared because the device cert is the credential.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairNetwork {
+    pub name: String,
+    pub network_key: String,
+}
+
+/// Messages for the device pairing protocol (ALPN `rayfish/pair/1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PairMsg {
+    Request {
+        secret: [u8; 32],
+        device_pubkey: EndpointId,
+    },
+    Response {
+        cert: DeviceCert,
+        #[serde(default)]
+        networks: Vec<PairNetwork>,
+    },
+}
+
+/// Messages for the `ray connect` friend-request handshake (ALPN
+/// `rayfish/connect/1`). The initiator (A) dials the recipient's (B) contact
+/// key, sends `Request`, and polls until `Approved`. Approval is recipient-only:
+/// only B acts, A just waits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectMsg {
+    /// A → B: request a direct connection. `from_endpoint` is A's transport id
+    /// (the key B pre-approves into the minted network); `from_contact_id` is
+    /// A's own contact key (for display/dedupe on B).
+    Request {
+        from_contact_id: EndpointId,
+        from_endpoint: EndpointId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
+    },
+    /// B → A: queued, not yet approved. A retries with backoff.
+    Pending,
+    /// B → A: approved. Carries the minted 2-peer network's room id and B as the
+    /// pinned coordinator, so A joins it like an invite-pinned join.
+    Approved {
+        room_id: EndpointId,
+        coordinator: EndpointId,
+    },
+    /// B → A: request rejected.
+    Denied { reason: String },
+}
+
+/// Control messages exchanged between peers over QUIC bidirectional streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlMsg {
+    /// Sent by a joining peer as the first message on an initial (non-reconnect)
+    /// join. Carries an optional invite secret (for invite-gated admission) and
+    /// the joiner's desired hostname/device cert. The coordinator branches on the
+    /// secret and the network's access mode to admit, gate, or deny.
+    JoinRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite_secret: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_cert: Option<DeviceCert>,
+    },
+    /// Coordinator response telling the joiner it has been queued for live
+    /// approval (closed network, no invite). The joiner retries until accepted.
+    JoinPending,
+    JoinApproved {
+        your_ip: Ipv4Addr,
+        members: Vec<Member>,
+    },
+    JoinDenied {
+        reason: String,
+    },
+    /// Notify connected members that the roster/blob changed. Payload-free: it
+    /// is a *trigger only*. Receivers reconverge from the network-key-signed
+    /// pkarr record, never from any peer-supplied membership data.
+    MemberSync,
+    /// Coordinator -> member: the current network-key-signed pkarr record
+    /// (`SignedPacket`, serialized), delivered over the mesh so a (re)connecting
+    /// member converges to the live roster without waiting on a fresh DHT lookup.
+    /// The receiver verifies the packet's signature and that its public key equals
+    /// the known network pubkey, and that it is newer than what it holds, before
+    /// applying. This is a *fresh signed record delivered over the link*, not
+    /// trusted peer-supplied membership: the record is self-verifying against the
+    /// network key exactly like the DHT copy, so the trust model is unchanged.
+    SignedRecord {
+        packet: Vec<u8>,
+    },
+    MeshHello {
+        identity: EndpointId,
+        ip: Ipv4Addr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_cert: Option<DeviceCert>,
+    },
+    MemberApproved {
+        identity: EndpointId,
+        ip: Ipv4Addr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hostname: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_cert: Option<DeviceCert>,
+    },
+    Welcome {
+        members: Vec<Member>,
+        approved: Vec<ApprovedEntry>,
+        /// The per-network secret key, present only when the coordinator admits a
+        /// pre-approved peer onto a `direct` (`ray connect`) 2-peer network. A
+        /// direct link is symmetric, so the requester is made a co-coordinator on
+        /// admission. Folding the key into the Welcome (delivered on the join
+        /// handshake stream the joiner already reads) makes the grant deterministic:
+        /// no separate best-effort `AdminGrant` stream that could be dropped or race
+        /// the joiner's handler setup. The joiner verifies it against the network
+        /// pubkey before adopting (see `admin_grant_key_valid`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_key: Option<[u8; 32]>,
+    },
+    /// Notify connected members that the signed group blob changed. Payload-free:
+    /// a *trigger only*. Receivers reconverge from the network-key-signed pkarr
+    /// record, never from any peer-supplied hash.
+    BlobUpdated,
+    /// Member -> coordinators: announce whether this sender currently offers itself
+    /// as an exit node on this network (`ray exit-node allow/none`). The
+    /// coordinator records the claim on the sender's roster entry
+    /// (`Member.exit_node`) and republishes the signed blob so peers can discover
+    /// the offer via `ray status`. A self-claim about the sender's own capability:
+    /// it only advertises availability; the exit node still gates real forwarding
+    /// with its local `exit_allow` list. Scoped to the enclosing
+    /// [`ControlFrame`]'s `net`.
+    ExitNodeOffer {
+        enabled: bool,
+    },
+    /// Member -> coordinators: announce whether this sender's data plane is
+    /// IPv6-only (`ray config set ipv6-only on`), meaning its mesh IPv4 is
+    /// assigned but not routed because another VPN owns `100.64.0.0/10` there.
+    /// The coordinator records it on the sender's roster entry
+    /// (`Member.ipv6_only`) and republishes, so peers stop handing out an A
+    /// record whose replies would leave through the other VPN. A self-claim
+    /// about the sender's own addressing, same shape as [`Self::ExitNodeOffer`].
+    /// Scoped to the enclosing [`ControlFrame`]'s `net`.
+    Ipv6Only {
+        enabled: bool,
+    },
+    /// Coordinator grants the per-network secret key to another member, making it
+    /// a co-coordinator (can publish the signed blob / suggest firewall rules).
+    /// Sent over the network's authenticated mesh ALPN, so only the targeted peer
+    /// receives it. The recipient stores the key and spawns a publisher.
+    AdminGrant {
+        network_pubkey: EndpointId,
+        /// 32-byte per-network secret key (`SecretKey::to_bytes`).
+        secret_key: [u8; 32],
+    },
+    FileOffer {
+        from: EndpointId,
+        filename: String,
+        size: u64,
+        mime_type: String,
+        blob_hash: blake3::Hash,
+    },
+    /// Coordinator → coordinators: share a minted single-use invite's hash so any
+    /// coordinator can redeem it. Carries the hash only, never the secret.
+    InviteShare {
+        id: String,
+        secret_hash: Vec<u8>,
+        expires: u64,
+    },
+    /// Coordinator → coordinators: a shared single-use invite was redeemed; burn it.
+    InviteUsed {
+        secret_hash: Vec<u8>,
+    },
+    /// Active liveness probe for `ray ping`. The receiver echoes back a `Pong`
+    /// carrying the same nonce over a fresh stream (the control readers drop the
+    /// stream's send half, so the reply cannot ride the request stream). The
+    /// pinging side correlates by nonce to measure round-trip time.
+    Ping {
+        nonce: u64,
+    },
+    /// Echo reply to a `Ping`, carrying the originating nonce.
+    Pong {
+        nonce: u64,
+    },
+    /// Connection-level announcement of *this sender's* per-connection network to
+    /// handle table. Since a single mesh connection now carries every network the
+    /// two peers share, each datagram is prefixed with a small `u16` handle
+    /// identifying its network; this message tells the peer which handle maps to
+    /// which network. Sender-authoritative: each side assigns handles in its own
+    /// namespace for the datagrams it sends, and the receiver caches this table to
+    /// decode inbound datagrams. Full snapshot, idempotent (replace on receipt),
+    /// re-sent whenever the shared-network set changes. Not scoped to a single
+    /// network (its frame carries `net = None`).
+    NetworkHandles {
+        entries: Vec<NetworkHandle>,
+        /// The sender's capability bitmask (see [`transport::FEATURE_IDLE_CLOSE`]).
+        /// Rides the handle announcement because that is sent by *both* ends right
+        /// after connect (the `MeshHello` handshake is one-directional, dialer to
+        /// acceptor, so it cannot carry a bidirectional capability). `#[serde(default)]`
+        /// so a peer on a build without this field decodes to `0` (no capabilities).
+        #[serde(default)]
+        features: u64,
+    },
+    /// Primary to secondary: this device has been unpaired (`ray unpair`). Sent
+    /// best-effort over a shared network's mesh connection. The receiver acts on
+    /// it only when the sender's identity is the `user_identity` in its own device
+    /// cert (so a stranger cannot trigger a wipe): it deletes its stored device
+    /// cert and leaves the networks it holds only by that cert. The authoritative
+    /// revocation is the per-network blob nullifier set; this is just a courtesy
+    /// wipe for a cooperative device.
+    Unpaired,
+    /// Primary to secondary: a freshly-signed cert at a new generation, pushed
+    /// after a rotation (`ray unpair`) so a kept device stays above the floor.
+    /// Accepted only when it is signed by the device's own user identity and
+    /// binds the device's own key at a generation no lower than the current one.
+    CertRefresh {
+        cert: DeviceCert,
+    },
+    /// A member deliberately leaving *this one* network (`ray leave`), signalled
+    /// in-band and scoped by the frame's `net`. Since one mesh connection now
+    /// carries every network two peers share, a plain connection close would sever
+    /// them all; this message lets the sender depart a single network while the
+    /// link stays up on the others. Payload-free: the departing identity is the
+    /// connection's authenticated remote, and the network is the frame tag. The
+    /// receiving coordinator prunes the member from the roster and republishes;
+    /// plain members learn of it from that republish on their next reconverge.
+    LeaveNetwork,
+    /// Secondary to primary: this device is unpairing itself and asks its primary
+    /// to write the authoritative nullifier (`ray unpair`-equivalent), since only
+    /// the primary holds the network key that signs the blob's nullifier set.
+    /// Payload-free: the requesting device is the connection's authenticated remote.
+    /// The primary acts only when the remote is one of its own paired secondaries
+    /// (a stranger is a no-op). Best-effort, sent while the link is still up; if it
+    /// is not delivered the device still self-tears-down and the primary can revoke
+    /// it later with `ray unpair`. Added after `LeaveNetwork`, so an older peer that
+    /// cannot decode this variant simply skips the frame (the pre-fix behavior).
+    RequestUnpair,
+    /// Coordinator to member: you have been removed from *this* network (`ray
+    /// kick`), the network scoped by the frame's `net`. A trigger, not authority:
+    /// the receiver confirms against the network-key-signed record and leaves the
+    /// network only if the record no longer lists it, so a stale or spurious kick
+    /// cannot evict a member. Acted on only when the sender is a coordinator; a
+    /// non-member/coordinator recipient ignores it. Best-effort, sent while the link
+    /// is up; a missed message falls back to the receiver's periodic reconverge.
+    KickedFromNetwork,
+    /// Receiver to sender: the receiver read a control frame it could not decode,
+    /// i.e. a variant from a newer build. `msg_kind` is the unknown variant's name
+    /// as it appeared on the wire (`to_vec_named` puts the name in the msgpack
+    /// map, so it survives even when the variant itself is unknown; see
+    /// [`FrameRead`]). Advisory and connection-level (`net: None`): nothing acts
+    /// on it beyond logging, it exists so the sender can tell its user "peer X
+    /// doesn't support Y" instead of features failing silently. Never sent in
+    /// reply to a `NotSupported` and bounded per connection (see
+    /// `MeshConnection::nack_unknown`), so two mismatched builds cannot ping-pong.
+    NotSupported {
+        msg_kind: String,
+    },
+}
+
+/// One `network pubkey → u16 handle` binding in a [`ControlMsg::NetworkHandles`]
+/// announcement. `handle` is stamped on datagrams the announcer sends for
+/// `network`; `0` is reserved as invalid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkHandle {
+    /// The network's public key (stable, unambiguous identifier).
+    pub network: EndpointId,
+    pub handle: u16,
+}
+
+/// Envelope wrapping every mesh control message with the network it pertains to.
+///
+/// The mesh transport uses a single ALPN (`rayfish/mesh/<version>`), so a
+/// connection is no longer bound to one network — the network can't be inferred
+/// from the ALPN and must ride in-band. `net` is the network public key for
+/// network-scoped messages (join, hello, roster/firewall triggers, gossip,
+/// ping); it is `None` for connection-level messages ([`ControlMsg::NetworkHandles`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlFrame {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<EndpointId>,
+    pub msg: ControlMsg,
+}
+
+/// Encode a network-scoped mesh control message as a length-prefixed msgpack
+/// [`ControlFrame`]. `net` is the network public key the message pertains to
+/// (`None` for connection-level messages like [`ControlMsg::NetworkHandles`]).
+pub fn encode_msg(net: Option<EndpointId>, msg: &ControlMsg) -> Vec<u8> {
+    let frame = ControlFrame {
+        net,
+        msg: msg.clone(),
+    };
+    let body = rmp_serde::to_vec_named(&frame).expect("serialize control frame");
+    let len = (body.len() as u32).to_be_bytes();
+    [len.as_slice(), &body].concat()
+}
+
+#[cfg(test)]
+fn decode_msg(data: &[u8]) -> Result<ControlFrame> {
+    anyhow::ensure!(data.len() >= 4, "message too short");
+    let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+    anyhow::ensure!(data.len() >= 4 + len, "incomplete message");
+    match decode_frame(&data[4..4 + len])? {
+        FrameRead::Frame(frame) => Ok(*frame),
+        FrameRead::Unknown { msg_kind } => anyhow::bail!("unknown control message: {msg_kind}"),
+    }
+}
+
+/// Outcome of decoding one control frame off the wire.
+#[derive(Debug)]
+pub enum FrameRead {
+    /// A frame this build understands. Boxed to keep the enum small next to
+    /// `Unknown`.
+    Frame(Box<ControlFrame>),
+    /// The bytes arrived intact but the [`ControlMsg`] did not decode: the
+    /// variant (or its payload) is from a newer build. `msg_kind` is the variant
+    /// name recovered from the msgpack body so the demux can answer with
+    /// [`ControlMsg::NotSupported`] instead of failing silently.
+    Unknown { msg_kind: String },
+}
+
+/// The shape of a frame whose [`ControlMsg`] this build cannot decode: just
+/// enough structure to recover the variant name for the `NotSupported` nack.
+#[derive(Deserialize)]
+struct FrameProbe {
+    msg: KindProbe,
+}
+
+/// `to_vec_named` encodes a unit variant as a bare string and a payload variant
+/// as a single-key map keyed by the variant name; either way the name survives
+/// even when the variant itself is unknown to this build.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KindProbe {
+    Unit(String),
+    Tagged(HashMap<String, serde::de::IgnoredAny>),
+}
+
+/// Decode a control-frame body (length prefix already stripped). A body that
+/// fails to decode as a [`ControlFrame`] is probed for its variant name and
+/// reported as [`FrameRead::Unknown`]; bytes without a recoverable name are a
+/// plain error (the demux skips them, as it always has).
+fn decode_frame(body: &[u8]) -> Result<FrameRead> {
+    let decode_err = match rmp_serde::from_slice(body) {
+        Ok(frame) => return Ok(FrameRead::Frame(Box::new(frame))),
+        Err(e) => e,
+    };
+    let probe: FrameProbe = rmp_serde::from_slice(body)
+        .with_context(|| format!("invalid control frame: {decode_err}"))?;
+    let msg_kind = match probe.msg {
+        KindProbe::Unit(name) => name,
+        KindProbe::Tagged(map) => map
+            .into_keys()
+            .next()
+            .context("control message map is empty")?,
+    };
+    Ok(FrameRead::Unknown { msg_kind })
+}
+
+pub async fn send_msg(
+    stream: &mut SendStream,
+    net: Option<EndpointId>,
+    msg: &ControlMsg,
+) -> Result<()> {
+    let data = encode_msg(net, msg);
+    stream
+        .write_all(&data)
+        .await
+        .context("send control message")?;
+    // Finish the stream so the FIN flushes the message. The protocol sends
+    // exactly one message per bidirectional stream (the reader does
+    // `accept_bi → recv_msg` in a loop), so finishing here is always correct.
+    // Without it, dropping the `SendStream` resets it (RESET_STREAM) and the
+    // peer loses any data not yet acknowledged, e.g. roster broadcasts sent
+    // over a persistent connection. (Delivery before a *connection* drop still
+    // needs the caller to wait on `conn.closed()`.)
+    let _ = stream.finish();
+    Ok(())
+}
+
+/// Read one mesh control message off a stream, discarding the frame envelope.
+/// Used by the handshake paths (join/reconnect/pair) that already know which
+/// network the stream belongs to and expect a specific message, so an
+/// unknown variant is an error here, not a skippable frame. The per-connection
+/// demux uses [`recv_frame`] instead, since it must route by `ControlFrame.net`
+/// and nack unknown variants.
+pub async fn recv_msg(stream: &mut RecvStream) -> Result<ControlMsg> {
+    match recv_frame(stream).await? {
+        FrameRead::Frame(frame) => Ok(frame.msg),
+        FrameRead::Unknown { msg_kind } => {
+            anyhow::bail!("peer sent a control message this build cannot decode: {msg_kind}")
+        }
+    }
+}
+
+/// Read one mesh control message off a stream, keeping the frame envelope (the
+/// network it pertains to, or `None` for connection-level messages). Used by the
+/// per-connection demux (`ProtocolRouter::drive_mesh_connection`) to route each
+/// frame to the right per-network handler. Tolerant of newer builds: a frame
+/// whose variant this build cannot decode comes back as [`FrameRead::Unknown`]
+/// rather than an error, carrying the variant name for the `NotSupported` nack.
+pub async fn recv_frame(stream: &mut RecvStream) -> Result<FrameRead> {
+    let body = recv_raw(stream).await?;
+    decode_frame(&body)
+}
+
+/// Send any serializable message as a length-prefixed msgpack frame, then finish
+/// the stream (same one-message-per-stream contract as [`send_msg`]). Used by
+/// the `ray connect` handshake (`ConnectMsg`).
+pub async fn send_framed<T: Serialize>(stream: &mut SendStream, msg: &T) -> Result<()> {
+    let body = rmp_serde::to_vec_named(msg).context("serialize framed message")?;
+    let len = (body.len() as u32).to_be_bytes();
+    stream
+        .write_all(&[len.as_slice(), &body].concat())
+        .await
+        .context("send framed message")?;
+    let _ = stream.finish();
+    Ok(())
+}
+
+/// Read a length-prefixed msgpack frame into any deserializable type.
+pub async fn recv_framed<T: serde::de::DeserializeOwned>(stream: &mut RecvStream) -> Result<T> {
+    let body = recv_raw(stream).await?;
+    rmp_serde::from_slice(&body).context("decode framed message")
+}
+
+/// Read one length-prefixed frame body off a stream, undecoded.
+async fn recv_raw(stream: &mut RecvStream) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .context("read message length")?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    anyhow::ensure!(len <= 65536, "framed message too large");
+    let mut body = vec![0u8; len];
+    stream
+        .read_exact(&mut body)
+        .await
+        .context("read message body")?;
+    Ok(body)
+}
+
+/// A pairing ticket is `bs58(endpoint_id[32] || secret[32])`, minted by the
+/// primary device's `start_pairing` and presented by the joining device.
+pub fn encode_pairing_ticket(endpoint: EndpointId, secret: &[u8; 32]) -> String {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(endpoint.as_bytes());
+    buf.extend_from_slice(secret);
+    bs58::encode(buf).into_string()
+}
+
+pub fn decode_pairing_ticket(s: &str) -> Result<(EndpointId, [u8; 32])> {
+    let raw = bs58::decode(s.trim())
+        .into_vec()
+        .context("ticket is not base58")?;
+    anyhow::ensure!(
+        raw.len() == 64,
+        "pairing ticket must be 64 bytes, got {}",
+        raw.len()
+    );
+    let endpoint = EndpointId::from_bytes(&raw[..32].try_into().unwrap())
+        .context("ticket endpoint id invalid")?;
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(&raw[32..]);
+    Ok((endpoint, secret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_id(seed: u8) -> EndpointId {
+        let mut key_bytes = [0u8; 32];
+        key_bytes[0] = seed;
+        iroh::SecretKey::from(key_bytes).public()
+    }
+
+    #[test]
+    fn test_roundtrip_join_approved() {
+        let msg = ControlMsg::JoinApproved {
+            your_ip: Ipv4Addr::new(100, 64, 0, 3),
+            members: vec![Member {
+                identity: test_id(1),
+                ip: Ipv4Addr::new(100, 64, 0, 2),
+                is_coordinator: true,
+                hostname: None,
+                user_identity: None,
+                device_cert: None,
+                collision_index: 0,
+                last_seen: None,
+                exit_node: false,
+                ipv6_only: false,
+            }],
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_mesh_hello() {
+        let msg = ControlMsg::MeshHello {
+            identity: test_id(1),
+            ip: Ipv4Addr::new(100, 64, 0, 4),
+            hostname: None,
+            device_cert: None,
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn network_handles_missing_features_decodes_to_zero() {
+        // A v0.2.0 peer encodes NetworkHandles without the `features` field (it
+        // predates it). `#[serde(default)]` must decode that to `0` so we treat the
+        // peer as advertising no capabilities and never idle-close its link.
+        #[derive(serde::Serialize)]
+        enum LegacyMsg {
+            NetworkHandles { entries: Vec<NetworkHandle> },
+        }
+        #[derive(serde::Serialize)]
+        struct LegacyFrame {
+            msg: LegacyMsg,
+        }
+        let legacy = LegacyFrame {
+            msg: LegacyMsg::NetworkHandles {
+                entries: vec![NetworkHandle {
+                    network: test_id(2),
+                    handle: 1,
+                }],
+            },
+        };
+        let body = rmp_serde::to_vec_named(&legacy).unwrap();
+        let frame: ControlFrame = rmp_serde::from_slice(&body).unwrap();
+        match frame.msg {
+            ControlMsg::NetworkHandles { features, entries } => {
+                assert_eq!(features, 0);
+                assert_eq!(entries.len(), 1);
+            }
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_roundtrip_not_supported() {
+        let msg = ControlMsg::NotSupported {
+            msg_kind: "ExitNodeOffer".to_string(),
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn unknown_struct_variant_probes_its_kind() {
+        // A frame from a newer build carrying a struct variant this build has
+        // never heard of. Decode must not error: it reports the variant name
+        // recovered from the msgpack map so the demux can nack it.
+        #[derive(serde::Serialize)]
+        enum FutureMsg {
+            ExitNodeTeleport { hops: u32 },
+        }
+        #[derive(serde::Serialize)]
+        struct FutureFrame {
+            msg: FutureMsg,
+        }
+        let body = rmp_serde::to_vec_named(&FutureFrame {
+            msg: FutureMsg::ExitNodeTeleport { hops: 3 },
+        })
+        .unwrap();
+        match decode_frame(&body).unwrap() {
+            FrameRead::Unknown { msg_kind } => assert_eq!(msg_kind, "ExitNodeTeleport"),
+            FrameRead::Frame(f) => panic!("decoded a future variant: {f:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_unit_variant_probes_its_kind() {
+        // Unit variants encode as a bare string under `to_vec_named`, not a map.
+        #[derive(serde::Serialize)]
+        enum FutureMsg {
+            Teleport,
+        }
+        #[derive(serde::Serialize)]
+        struct FutureFrame {
+            msg: FutureMsg,
+        }
+        let body = rmp_serde::to_vec_named(&FutureFrame {
+            msg: FutureMsg::Teleport,
+        })
+        .unwrap();
+        match decode_frame(&body).unwrap() {
+            FrameRead::Unknown { msg_kind } => assert_eq!(msg_kind, "Teleport"),
+            FrameRead::Frame(f) => panic!("decoded a future variant: {f:?}"),
+        }
+    }
+
+    #[test]
+    fn known_frame_decodes_as_frame() {
+        let body = rmp_serde::to_vec_named(&ControlFrame {
+            net: None,
+            msg: ControlMsg::Ping { nonce: 7 },
+        })
+        .unwrap();
+        match decode_frame(&body).unwrap() {
+            FrameRead::Frame(f) => assert_eq!(f.msg, ControlMsg::Ping { nonce: 7 }),
+            FrameRead::Unknown { msg_kind } => panic!("known variant probed as {msg_kind}"),
+        }
+    }
+
+    #[test]
+    fn garbage_frame_is_an_error_not_unknown() {
+        // Bytes that are not even a frame envelope: no kind to nack, plain error
+        // (the demux skips it, as it always has).
+        assert!(decode_frame(&[0xc1, 0xff, 0x00]).is_err());
+    }
+
+    #[test]
+    fn test_roundtrip_join_request() {
+        let msg = ControlMsg::JoinRequest {
+            invite_secret: Some(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+            hostname: Some("alice".to_string()),
+            device_cert: None,
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_join_request_no_invite() {
+        let msg = ControlMsg::JoinRequest {
+            invite_secret: None,
+            hostname: None,
+            device_cert: None,
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_join_pending() {
+        let msg = ControlMsg::JoinPending;
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_connect_msg() {
+        let msgs = vec![
+            ConnectMsg::Request {
+                from_contact_id: test_id(1),
+                from_endpoint: test_id(2),
+                hostname: Some("dario".to_string()),
+            },
+            ConnectMsg::Pending,
+            ConnectMsg::Approved {
+                room_id: test_id(3),
+                coordinator: test_id(4),
+            },
+            ConnectMsg::Denied {
+                reason: "no".to_string(),
+            },
+        ];
+        for msg in msgs {
+            let body = rmp_serde::to_vec_named(&msg).unwrap();
+            let decoded: ConnectMsg = rmp_serde::from_slice(&body).unwrap();
+            assert_eq!(msg, decoded);
+        }
+    }
+
+    #[test]
+    fn test_roundtrip_join_denied() {
+        let msg = ControlMsg::JoinDenied {
+            reason: "not authorized".to_string(),
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_member_sync() {
+        let msg = ControlMsg::MemberSync;
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_member_approved() {
+        let msg = ControlMsg::MemberApproved {
+            identity: test_id(1),
+            ip: Ipv4Addr::new(100, 64, 12, 34),
+            hostname: None,
+            device_cert: None,
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_welcome() {
+        use crate::membership::ApprovedEntry;
+        let msg = ControlMsg::Welcome {
+            members: vec![Member {
+                identity: test_id(1),
+                ip: Ipv4Addr::new(100, 64, 0, 2),
+                is_coordinator: true,
+                hostname: None,
+                user_identity: None,
+                device_cert: None,
+                collision_index: 0,
+                last_seen: None,
+                exit_node: false,
+                ipv6_only: false,
+            }],
+            approved: vec![ApprovedEntry {
+                identity: test_id(2),
+                ip: Ipv4Addr::new(100, 64, 0, 5),
+                hostname: None,
+                user_identity: None,
+                device_cert: None,
+                collision_index: 0,
+            }],
+            direct_key: Some([7u8; 32]),
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_file_offer() {
+        let msg = ControlMsg::FileOffer {
+            from: test_id(1),
+            filename: "report.pdf".to_string(),
+            size: 1_048_576,
+            mime_type: "application/pdf".to_string(),
+            blob_hash: blake3::hash(b"file contents"),
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_blob_updated() {
+        let msg = ControlMsg::BlobUpdated;
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+    }
+
+    #[test]
+    fn test_roundtrip_admin_grant() {
+        let key = test_key(7);
+        let msg = ControlMsg::AdminGrant {
+            network_pubkey: test_id(1),
+            secret_key: key.to_bytes(),
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+        if let ControlMsg::AdminGrant { secret_key, .. } = decoded.msg {
+            assert_eq!(SecretKey::from(secret_key).public(), key.public());
+        }
+    }
+
+    fn test_key(seed: u8) -> SecretKey {
+        let mut key_bytes = [0u8; 32];
+        key_bytes[0] = seed;
+        SecretKey::from(key_bytes)
+    }
+
+    #[test]
+    fn test_device_cert_sign_verify() {
+        let user_key = test_key(1);
+        let device_key = test_key(2);
+        let cert = DeviceCert::create(&user_key, &device_key.public(), 0);
+        assert!(cert.verify());
+        assert_eq!(cert.user_identity, user_key.public());
+        assert_eq!(cert.device_key, device_key.public());
+    }
+
+    #[test]
+    fn test_device_cert_generation_sign_verify() {
+        let user_key = test_key(1);
+        let device_key = test_key(2);
+        let cert = DeviceCert::create(&user_key, &device_key.public(), 7);
+        assert!(cert.verify());
+        assert_eq!(cert.generation, 7);
+    }
+
+    #[test]
+    fn test_device_cert_generation_tamper_fails() {
+        // Editing the generation to jump a floor breaks the signature.
+        let user_key = test_key(1);
+        let device_key = test_key(2);
+        let mut cert = DeviceCert::create(&user_key, &device_key.public(), 3);
+        cert.generation = 9;
+        assert!(!cert.verify());
+    }
+
+    #[test]
+    fn test_device_cert_gen0_backcompat() {
+        // A generation-0 cert signs over the device key alone, so a cert minted
+        // before the field existed (deserialized as generation 0) still verifies.
+        let user_key = test_key(1);
+        let device_key = test_key(2);
+        let legacy_sig = user_key.sign(device_key.public().as_bytes());
+        let cert = DeviceCert {
+            user_identity: user_key.public(),
+            device_key: device_key.public(),
+            generation: 0,
+            signature: legacy_sig,
+        };
+        assert!(cert.verify());
+    }
+
+    #[test]
+    fn test_device_cert_rejects_wrong_signer() {
+        let user_key = test_key(1);
+        let device_key = test_key(2);
+        let wrong_key = test_key(3);
+        let mut cert = DeviceCert::create(&user_key, &device_key.public(), 0);
+        cert.user_identity = wrong_key.public();
+        assert!(!cert.verify());
+    }
+
+    #[test]
+    fn test_roundtrip_mesh_hello_with_cert() {
+        let user_key = test_key(1);
+        let device_key = test_key(2);
+        let cert = DeviceCert::create(&user_key, &device_key.public(), 0);
+        let msg = ControlMsg::MeshHello {
+            identity: device_key.public(),
+            ip: Ipv4Addr::new(100, 64, 0, 5),
+            hostname: Some("alice".to_string()),
+            device_cert: Some(cert),
+        };
+        let bytes = encode_msg(None, &msg);
+        let decoded = decode_msg(&bytes).unwrap();
+        assert_eq!(msg, decoded.msg);
+        if let ControlMsg::MeshHello {
+            device_cert: Some(c),
+            ..
+        } = &decoded.msg
+        {
+            assert!(c.verify());
+        } else {
+            panic!("expected MeshHello with cert");
+        }
+    }
+
+    #[test]
+    fn test_roundtrip_invite_share_and_used() {
+        for msg in [
+            ControlMsg::InviteShare {
+                id: "ab3f".into(),
+                secret_hash: vec![1, 2, 3],
+                expires: 42,
+            },
+            ControlMsg::InviteUsed {
+                secret_hash: vec![4, 5, 6],
+            },
+        ] {
+            let bytes = encode_msg(None, &msg);
+            assert_eq!(decode_msg(&bytes).unwrap().msg, msg);
+        }
+    }
+
+    #[test]
+    fn test_roundtrip_ping_pong() {
+        for msg in [
+            ControlMsg::Ping { nonce: 0 },
+            ControlMsg::Ping { nonce: u64::MAX },
+            ControlMsg::Pong {
+                nonce: 0x0123_4567_89ab_cdef,
+            },
+        ] {
+            let bytes = encode_msg(None, &msg);
+            assert_eq!(decode_msg(&bytes).unwrap().msg, msg);
+        }
+    }
+
+    #[test]
+    fn pairing_ticket_roundtrips() {
+        let endpoint = iroh::SecretKey::generate().public();
+        let secret = [7u8; 32];
+        let ticket = encode_pairing_ticket(endpoint, &secret);
+        let (got_endpoint, got_secret) = decode_pairing_ticket(&ticket).unwrap();
+        assert_eq!(got_endpoint, endpoint);
+        assert_eq!(got_secret, secret);
+    }
+
+    #[test]
+    fn decode_pairing_ticket_rejects_wrong_length() {
+        // 64-byte payload is required (32 + 32); an invite code (80 bytes) must not parse.
+        let eighty = bs58::encode(vec![0u8; 80]).into_string();
+        assert!(decode_pairing_ticket(&eighty).is_err());
+        assert!(decode_pairing_ticket("not-base58!!").is_err());
+    }
+
+    #[test]
+    fn pair_response_networks_defaults_when_absent() {
+        // An old Response encoded without the networks field must still decode,
+        // with an empty list.
+        #[derive(serde::Serialize)]
+        enum OldPairMsg {
+            Response { cert: DeviceCert },
+        }
+        let user = SecretKey::generate();
+        let device = SecretKey::generate().public();
+        let cert = DeviceCert::create(&user, &device, 0);
+        let bytes = rmp_serde::to_vec_named(&OldPairMsg::Response { cert: cert.clone() }).unwrap();
+
+        let decoded: PairMsg = rmp_serde::from_slice(&bytes).unwrap();
+        match decoded {
+            PairMsg::Response { networks, .. } => assert!(networks.is_empty()),
+            _ => panic!("expected Response"),
+        }
+    }
+}
